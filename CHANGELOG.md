@@ -14,8 +14,42 @@
   with it (2026-10-14, 2026-10-28, 2026-11-18).
 - Overlay fonts are cached, which fixes a crash mid-recording on macOS 26 (NSInvalidArgumentException
   while measuring overlay text).
-- A recording whose file write fails is reported instead of transcribed with gaps (4.0.2 behaviour,
-  now on the AudioQueue path).
+- The 4.0.2 "recording write failed" path is gone: the recording no longer goes through a file.
+
+#### Security and privacy (audit of 2026-11-22)
+
+- The recording is kept in memory and never written to disk. Before, it was appended to
+  `$TMPDIR/voice_<id>.wav` while you spoke, so any process running as you could read the
+  microphone audio without microphone permission, or swap the file so Voice transcribed and
+  typed its audio instead. `--bench --prep old` no longer makes a temporary copy either.
+- Models (speech, cleanup and the bundled voice activity model) are opened once without
+  following symlinks, read into memory, checked against their pinned SHA-256 and loaded from
+  those same bytes (`ve_blob_load_verified`), so a file swapped or rewritten after the check
+  is never parsed. The cleanup model is no longer memory-mapped from its file.
+- `VOICE_VAD_MODEL` is honored only by `Voice --bench` (and DEBUG builds), and the voice
+  activity model is checksum-verified like the others.
+- Nothing dictated into a password field (AXSecureTextField) or while secure input is on is
+  saved, kept for Paste Last or shown in the overlay.
+- New installs don't save transcripts; if turned on they go in
+  `~/Library/Application Support/Voice/Transcripts` and are kept 30 days. New "Keep
+  transcripts" setting (1, 7, 30, 90 days, or until deleted); it only ever deletes files named
+  like Voice's own. Existing installs keep saving to `~/Documents/Voice Transcripts` with no
+  automatic deletion until changed; nothing is moved or deleted by the upgrade. Transcript
+  files are created owner-only from the start.
+- Dictated text on the clipboard is limited to this Mac (no Universal Clipboard) and marked
+  `org.nspasteboard.TransientType` + `ConcealedType` so clipboard managers skip it: paste
+  fallback, Paste Last and history Copy.
+- Text pasted into terminals (now also Ghostty, Warp and Tabby) is one printable line: line
+  breaks become spaces; other C0/C1 control characters and DEL are dropped.
+- Updates: the appcast `url` must be under `https://github.com/sho-luv/Voice/releases/download/`;
+  an optional `sha256` field makes Voice download and verify the DMG itself (RELEASING.md).
+- The duplicate-instance check quits only for a process whose signature satisfies Voice's
+  own designated requirement, not anything claiming the bundle ID.
+- Release workflow: pinned `macos-15` image, create-dmg pinned by version and SHA-256, no
+  Homebrew installs, signing keychain created only around the two codesign steps and deleted
+  right after each, notary credentials passed per step instead of stored.
+- Privacy policy (website `privacy.html`) rewritten to match: saved transcripts, clipboard,
+  password fields, network use, Stripe tips.
 
 #### Recording quality
 

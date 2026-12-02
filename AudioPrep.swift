@@ -166,12 +166,11 @@ enum Bench {
         var samples: [Float]?
         switch prep {
         case "old":
-            // The 4.0.2 path: peak-normalize the file in place, then load it.
-            let copy = NSTemporaryDirectory() + "voice_bench_\(ProcessInfo.processInfo.globallyUniqueString).wav"
-            try? FileManager.default.copyItem(atPath: path, toPath: copy)
-            normalizeWavFile(at: copy)
-            samples = loadPCM16Wav(at: copy)
-            try? FileManager.default.removeItem(atPath: copy)
+            // The 4.0.2 path: peak-normalize the WAV, then load it. In memory: no temporary copy.
+            if var data = try? Data(contentsOf: URL(fileURLWithPath: path)) {
+                normalizeWavData(&data)
+                samples = loadPCM16Wav(data: data)
+            }
         default:
             samples = loadPCM16Wav(at: path)
         }

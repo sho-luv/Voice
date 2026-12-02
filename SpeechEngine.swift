@@ -47,21 +47,34 @@ struct ModelSpec {
 
     var isInstalled: Bool { installedPath != nil }
 
-    var verifiedInstalledPath: String? {
+    /// The installed model read once into memory and checked against its pinned SHA-256
+    /// (`ve_blob_load_verified`): opened without following symlinks, hashed in memory, and
+    /// the engine loads those same bytes, so the file can't be swapped or rewritten between
+    /// the check and the load. A downloaded copy that fails the check is deleted so the next
+    /// launch downloads it again. Free the result with `ve_blob_free` once the model is loaded.
+    func verifiedBlob() -> OpaquePointer? {
         guard let path = installedPath else { return nil }
         if path == downloadPath {
             let fm = FileManager.default
             try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: ModelSpec.modelDirectory)
             try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
         }
-        guard sha256Hex(ofFileAt: path) == sha256 else {
-            NSLog("Voice: refusing model with invalid checksum: %@", path)
-            if path == downloadPath {
+        var status = VE_BLOB_OK
+        let blob = ve_blob_load_verified(path, sha256, bytes + 1, &status)
+        if blob == nil {
+            NSLog("Voice: refusing model %@ (status %d)", path, Int(status.rawValue))
+            if status == VE_BLOB_MISMATCH, path == downloadPath {
                 try? FileManager.default.removeItem(atPath: path)
             }
-            return nil
         }
-        return path
+        return blob
+    }
+
+    /// True when the installed model passes the same check the engine load uses.
+    var isVerified: Bool {
+        guard let blob = verifiedBlob() else { return false }
+        ve_blob_free(blob)
+        return true
     }
 
     var sizeDescription: String {
@@ -109,12 +122,30 @@ enum ModelCatalog {
     )
 
     // Silero VAD v6.2.0 (ggml, 0.9 MB), shipped inside the app bundle: it gates every
-    // recording, so it can't wait for a download. Source and checksum are in
-    // build-app.sh. VOICE_VAD_MODEL lets `--bench` runs from a bare binary find it.
+    // recording, so it can't wait for a download. Source in build-app.sh; the checksum is
+    // checked at build time there and again at every load here, like the other models.
     static let voiceActivityFileName = "ggml-silero-v6.2.0.bin"
+    static let voiceActivitySHA256 = "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987"
+    static let voiceActivityBytes: Int64 = 885_098
+
+    /// Set by `Voice --bench` only. Developer overrides (VOICE_VAD_MODEL) are ignored
+    /// otherwise, so the environment of a normal launch can't point the app at another file.
+    static var developerOverridesAllowed: Bool = {
+        #if DEBUG
+        return true
+        #else
+        return false
+        #endif
+    }()
+
+    /// Where to look for the voice activity model. VOICE_VAD_MODEL (only under `--bench`
+    /// or a DEBUG build) lets a bare binary outside the bundle find it; whichever path is
+    /// used, the file must still match `voiceActivitySHA256`.
     static var voiceActivityPath: String? {
         var candidates = [(Bundle.main.resourcePath ?? "") + "/Models/" + voiceActivityFileName]
-        if let override = ProcessInfo.processInfo.environment["VOICE_VAD_MODEL"] { candidates.insert(override, at: 0) }
+        if developerOverridesAllowed, let override = ProcessInfo.processInfo.environment["VOICE_VAD_MODEL"] {
+            candidates.insert(override, at: 0)
+        }
         return candidates.first { FileManager.default.fileExists(atPath: $0) }
     }
 
@@ -318,17 +349,18 @@ final class SpeechEngine {
         if let asr { ve_asr_free(asr) }
         asr = nil
         asrModelID = nil
-        guard let path = model.verifiedInstalledPath else {
-            NSLog("Voice: speech model %@ not installed", model.id)
+        let start = Date()
+        guard let blob = model.verifiedBlob() else {
+            NSLog("Voice: speech model %@ not installed or not verified", model.id)
             return nil
         }
-        let start = Date()
-        asr = ve_asr_load(path, model.asrKind)
+        asr = ve_asr_load(blob, model.asrKind)
+        ve_blob_free(blob)
         if asr != nil {
             asrModelID = model.id
             NSLog("Voice: loaded %@ in %.0f ms", model.id, Date().timeIntervalSince(start) * 1000)
         } else {
-            NSLog("Voice: failed to load speech model %@", path)
+            NSLog("Voice: failed to load speech model %@", model.id)
         }
         return asr
     }
@@ -356,7 +388,15 @@ final class SpeechEngine {
             NSLog("Voice: voice activity model not found, transcribing recordings whole")
             return nil
         }
-        vad = ve_vad_load(path, min(threads, 4))
+        var status = VE_BLOB_OK
+        guard let blob = ve_blob_load_verified(path, ModelCatalog.voiceActivitySHA256,
+                                               ModelCatalog.voiceActivityBytes + 1, &status) else {
+            vadUnavailable = true
+            NSLog("Voice: refusing voice activity model %@ (status %d)", path, Int(status.rawValue))
+            return nil
+        }
+        vad = ve_vad_load(blob, min(threads, 4))
+        ve_blob_free(blob)
         if vad == nil {
             vadUnavailable = true
             NSLog("Voice: failed to load voice activity model %@", path)
@@ -366,13 +406,14 @@ final class SpeechEngine {
 
     private func loadCleanup() -> OpaquePointer? {
         if let llm { return llm }
-        guard let path = ModelCatalog.cleanup.verifiedInstalledPath else { return nil }
         let start = Date()
-        llm = ve_llm_load(path, llmContextSize)
+        guard let blob = ModelCatalog.cleanup.verifiedBlob() else { return nil }
+        llm = ve_llm_load(blob, llmContextSize)
+        ve_blob_free(blob)
         if llm != nil {
             NSLog("Voice: loaded cleanup model in %.0f ms", Date().timeIntervalSince(start) * 1000)
         } else {
-            NSLog("Voice: failed to load cleanup model %@", path)
+            NSLog("Voice: failed to load cleanup model")
         }
         return llm
     }
@@ -403,7 +444,12 @@ final class SpeechEngine {
 // Reads a 16-bit PCM mono WAV (what the recorder writes) into float samples.
 // Walks the RIFF chunks rather than assuming a 44-byte header.
 func loadPCM16Wav(at path: String, normalize: Bool = false) -> [Float]? {
-    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)), data.count > 12 else { return nil }
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+    return loadPCM16Wav(data: data, normalize: normalize)
+}
+
+func loadPCM16Wav(data: Data, normalize: Bool = false) -> [Float]? {
+    guard data.count > 12 else { return nil }
     return data.withUnsafeBytes { raw -> [Float]? in
         func u32(_ o: Int) -> Int { Int(raw.loadUnaligned(fromByteOffset: o, as: UInt32.self).littleEndian) }
         guard raw.count > 12,
@@ -687,33 +733,15 @@ enum SelfTest {
         }
         print("Vocabulary checks: \(failures == 0 ? "passed" : "FAILED")")
 
-        let updateURLCases = [
-            ("https://github.com/sho-luv/Voice/releases/download/v4.0.2/Voice.dmg", true),
-            ("https://objects.githubusercontent.com/github-production-release-asset/Voice.dmg", true),
-            ("https://faradaysoft.com/download/Voice.dmg", true),
-            ("http://faradaysoft.com/Voice.dmg", false),
-            ("https://evil.example/Voice.dmg", false),
-            ("file:///tmp/Voice.dmg", false),
-            ("voice://thanks", false),
-            ("https://faradaysoft.com.evil.example/Voice.dmg", false),
-            ("https://user@github.com/Voice.dmg", false),
-            ("https://github.com:444/Voice.dmg", false),
-        ]
-        let urlFailuresBefore = failures
-        for (value, shouldTrust) in updateURLCases {
-            let trusted = trustedUpdateDownloadURL(value) != nil
-            if trusted != shouldTrust {
-                print("Update URL regression failed for: \(value)")
-                failures += 1
-            }
-        }
-        print("Update URL checks: \(failures == urlFailuresBefore ? "passed" : "FAILED")")
+        // Update URLs, models, recording, transcripts, pasteboard, terminals: SecuritySelfTest (Voice.swift).
+        failures += SecuritySelfTest.run()
+        failures += AboutLinks.selfTest()
 
         func ms(_ start: Date) -> String { String(format: "%4.0f ms", Date().timeIntervalSince(start) * 1000) }
 
         print("speech model: \(model.id) — \(model.installedPath ?? "NOT INSTALLED")")
         print("cleanup model: \(ModelCatalog.cleanup.installedPath ?? "NOT INSTALLED")")
-        guard model.verifiedInstalledPath != nil else { return 2 }
+        guard model.isVerified else { return 2 }
 
         for file in files {
             guard let samples = loadPCM16Wav(at: file) else {

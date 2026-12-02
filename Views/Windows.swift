@@ -20,7 +20,7 @@ final class AppModel: ObservableObject {
 }
 
 enum HomeRoute: String, Identifiable {
-    case support, look
+    case support, look, about
     var id: String { rawValue }
 }
 

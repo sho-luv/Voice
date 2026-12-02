@@ -15,6 +15,14 @@
 #include "parakeet.h"
 #include "whisper.h"
 
+#include <CommonCrypto/CommonDigest.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -39,6 +47,11 @@ struct ve_llm {
 
 struct ve_vad {
     whisper_vad_context * ctx = nullptr;
+};
+
+struct ve_blob {
+    unsigned char * data = nullptr;
+    size_t size = 0;
 };
 
 static bool g_verbose = false;
@@ -71,21 +84,87 @@ void ve_init(bool verbose) {
     });
 }
 
+// MARK: - Verified model bytes
+
+ve_blob * ve_blob_load_verified(const char * path, const char * sha256_hex,
+                                long long max_bytes, ve_blob_status * status) {
+    auto fail = [status](ve_blob_status s) -> ve_blob * {
+        if (status) *status = s;
+        return nullptr;
+    };
+    if (!path || !sha256_hex || strlen(sha256_hex) != CC_SHA256_DIGEST_LENGTH * 2) return fail(VE_BLOB_MISSING);
+
+    // One descriptor for everything: no symlink at the last component, and it must be a regular file.
+    const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return fail(VE_BLOB_MISSING);
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0
+        || (max_bytes > 0 && st.st_size > max_bytes)) {
+        close(fd);
+        return fail(VE_BLOB_MISSING);
+    }
+    const size_t size = (size_t) st.st_size;
+    auto * data = static_cast<unsigned char *>(malloc(size));
+    if (!data) { close(fd); return fail(VE_BLOB_READ_FAIL); }
+
+    size_t done = 0;
+    while (done < size) {
+        const size_t want = std::min<size_t>(size - done, (size_t) 64 << 20);
+        const ssize_t got = read(fd, data + done, want);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) { free(data); close(fd); return fail(VE_BLOB_READ_FAIL); }
+        done += (size_t) got;
+    }
+    close(fd);
+
+    // Hash the bytes now in memory: these, and only these, are what the loaders parse.
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    for (size_t off = 0; off < size; ) {
+        const size_t n = std::min<size_t>(size - off, (size_t) 1 << 30);
+        CC_SHA256_Update(&ctx, data + off, (CC_LONG) n);
+        off += n;
+    }
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    static const char * hex = "0123456789abcdef";
+    bool match = true;
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
+        const char hi = (char) tolower((unsigned char) sha256_hex[2 * i]);
+        const char lo = (char) tolower((unsigned char) sha256_hex[2 * i + 1]);
+        if (hi != hex[digest[i] >> 4] || lo != hex[digest[i] & 0xf]) match = false;
+    }
+    if (!match) { free(data); return fail(VE_BLOB_MISMATCH); }
+
+    auto * blob = new ve_blob();
+    blob->data = data;
+    blob->size = size;
+    if (status) *status = VE_BLOB_OK;
+    return blob;
+}
+
+void ve_blob_free(ve_blob * blob) {
+    if (!blob) return;
+    free(blob->data);
+    delete blob;
+}
+
 // MARK: - Speech recognition
 
-ve_asr * ve_asr_load(const char * model_path, ve_asr_kind kind) {
+ve_asr * ve_asr_load(const ve_blob * model, ve_asr_kind kind) {
+    if (!model || !model->data) return nullptr;
     auto * asr = new ve_asr();
     asr->kind = kind;
     if (kind == VE_ASR_PARAKEET) {
         parakeet_context_params cparams = parakeet_context_default_params();
         cparams.use_gpu = true;
-        asr->pctx = parakeet_init_from_file_with_params(model_path, cparams);
+        asr->pctx = parakeet_init_from_buffer_with_params(model->data, model->size, cparams);
         if (!asr->pctx) { delete asr; return nullptr; }
     } else {
         whisper_context_params cparams = whisper_context_default_params();
         cparams.use_gpu    = true;
         cparams.flash_attn = true;
-        asr->wctx = whisper_init_from_file_with_params(model_path, cparams);
+        asr->wctx = whisper_init_from_buffer_with_params(model->data, model->size, cparams);
         if (!asr->wctx) { delete asr; return nullptr; }
     }
     return asr;
@@ -148,13 +227,39 @@ void ve_asr_free(ve_asr * asr) {
 
 // MARK: - Voice activity detection
 
-ve_vad * ve_vad_load(const char * model_path, int n_threads) {
+namespace {
+struct blob_reader {
+    const ve_blob * blob;
+    size_t offset;
+};
+}
+
+ve_vad * ve_vad_load(const ve_blob * model, int n_threads) {
+    if (!model || !model->data) return nullptr;
     whisper_vad_context_params cparams = whisper_vad_default_context_params();
     cparams.n_threads = n_threads;
     // The model is under 1 MB: the CPU runs it far faster than real time, and
     // staying off Metal keeps it independent of the recognizer's GPU state.
     cparams.use_gpu   = false;
-    whisper_vad_context * ctx = whisper_vad_init_from_file_with_params(model_path, cparams);
+    blob_reader reader = { model, 0 };
+    whisper_model_loader loader = {};
+    loader.context = &reader;
+    loader.read = [](void * ctx, void * output, size_t read_size) -> size_t {
+        auto * r = static_cast<blob_reader *>(ctx);
+        const size_t left = r->blob->size - r->offset;
+        const size_t n = read_size < left ? read_size : left;
+        if (n > 0) memcpy(output, r->blob->data + r->offset, n);
+        // Past the end: zero-fill, as a short read of a file would leave the caller's buffer undefined.
+        if (n < read_size) memset(static_cast<char *>(output) + n, 0, read_size - n);
+        r->offset += n;
+        return n;
+    };
+    loader.eof = [](void * ctx) -> bool {
+        auto * r = static_cast<blob_reader *>(ctx);
+        return r->offset >= r->blob->size;
+    };
+    loader.close = [](void *) {};
+    whisper_vad_context * ctx = whisper_vad_init_with_params(&loader, cparams);
     if (!ctx) return nullptr;
     auto * vad = new ve_vad();
     vad->ctx = ctx;
@@ -198,12 +303,19 @@ void ve_vad_free(ve_vad * vad) {
 
 // MARK: - Text cleanup LLM
 
-ve_llm * ve_llm_load(const char * model_path, int n_ctx) {
+ve_llm * ve_llm_load(const ve_blob * model, int n_ctx) {
+    if (!model || !model->data) return nullptr;
     auto * llm = new ve_llm();
 
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = 99;
-    llm->model = llama_model_load_from_file(model_path, mparams);
+    // Read from the verified bytes in memory, not the file: no mmap of a file that
+    // could change underneath, so the tensors are the ones that were hashed.
+    mparams.load_mode = LLAMA_LOAD_MODE_NONE;
+    FILE * f = fmemopen(model->data, model->size, "rb");
+    if (!f) { delete llm; return nullptr; }
+    llm->model = llama_model_load_from_file_ptr(f, mparams);
+    fclose(f);
     if (!llm->model) { delete llm; return nullptr; }
     llm->vocab = llama_model_get_vocab(llm->model);
 

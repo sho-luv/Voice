@@ -60,10 +60,10 @@ Accessibility permission is tied to the code signature. Sign with a stable ident
 ## Pipeline
 
 1. `InputMonitor` (CGEventTap) detects hold, double-tap (hands-free, `.popo`) and Escape.
-2. `beginCapture` starts `AudioCapture` (AudioQueue, 16 kHz mono Int16 into a temp WAV) before any UI, and calls `SpeechEngine.prepare` so the models load while the user talks. A mic that sends only zeros for 2 s is swapped for the built-in one.
-3. `endCapture` keeps capturing for 250 ms after release, then finalizes the WAV. `transcribeAndProcess` loads the samples, deletes the file and calls `SpeechEngine.transcribeRecording`: voice activity detection, "No speech detected" if there is none, trim, cut at pauses into pieces of at most 28 s, transcribe each (`AudioPrep`).
+2. `beginCapture` starts `AudioCapture` (AudioQueue, 16 kHz mono Int16 into an in-memory `RecordingBuffer`; never a file, see the security notes in CHANGELOG) before any UI, and calls `SpeechEngine.prepare` so the models load while the user talks. A mic that sends only zeros for 2 s is swapped for the built-in one.
+3. `endCapture` keeps capturing for 250 ms after release, then hands the buffer to `transcribeAndProcess`, which converts and wipes it and calls `SpeechEngine.transcribeRecording`: voice activity detection, "No speech detected" if there is none, trim, cut at pauses into pieces of at most 28 s, transcribe each (`AudioPrep`).
 4. `polishTranscript` removes hesitations deterministically, runs the LLM only if `TextCleanup.needsModel`, and keeps the output only if `TextCleanup.acceptModelOutput` passes.
-5. `TextInjector` inserts through the Accessibility API, or pastes via the clipboard in terminals.
+5. `TextInjector` inserts through the Accessibility API, or pastes via the clipboard (this Mac only, transient + concealed markers; one sanitized line for terminals). Text dictated into a secure field is typed but never saved or kept. Models load only through `ve_blob_load_verified` (read once, SHA-256 checked, parsed from memory).
 
 State: `AppState` is `.idle` → `.recording`/`.popo` → `.processing` → `.idle`. `updateIcon()` mirrors it into `AppModel.shared.state`, which the SwiftUI hero watches (listening pulse, bounce on done). The overlay's own `MicController` gets the live audio level (`setLevel`).
 

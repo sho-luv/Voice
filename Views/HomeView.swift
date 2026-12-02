@@ -87,6 +87,7 @@ struct HomeView: View {
                 switch route {
                 case .support: SupportView()
                 case .look: LookView()
+                case .about: AboutView()
                 }
             }
         }
@@ -110,6 +111,7 @@ struct HomeView: View {
             Tag(text: "Voice \(version)")
             if support.isSupporter { Tag(text: "♥ Supporter", filled: true) }
             Spacer()
+            IconButton(systemImage: "info", label: "About Voice") { model.route = .about }
             IconButton(systemImage: "paintpalette.fill", label: "Customize your look") { model.route = .look }
             IconButton(systemImage: "heart.fill", label: "Support Voice", tint: theme.accent) { model.route = .support }
         }
@@ -470,7 +472,14 @@ private struct HistoryPanel: View {
                     settings.bind(\.transcriptionLanguage).wrappedValue = code
                 }
                 Divider().overlay(theme.ink.opacity(0.08))
-                ThemedToggle(title: "Save transcripts", subtitle: "One text file per dictation, on this Mac.", isOn: settings.bind(\.saveTranscripts))
+                ThemedToggle(title: "Save transcripts",
+                             subtitle: "One text file per dictation, on this Mac. Never for password fields.",
+                             isOn: settings.bind(\.saveTranscripts))
+                ChoiceMenu(label: "Keep transcripts", value: retentionName(Settings.shared.transcriptRetentionDays),
+                           options: Settings.retentionChoices.map { (String($0), retentionName($0)) }) { value in
+                    settings.bind(\.transcriptRetentionDays).wrappedValue = Int(value) ?? 30
+                    reload()
+                }
                 HStack(spacing: 8) {
                     Text(abbreviatedPath).font(.mono(10)).foregroundStyle(theme.mutedInk).lineLimit(1).truncationMode(.head)
                     Spacer()
@@ -500,6 +509,14 @@ private struct HistoryPanel: View {
         .onChange(of: model.lastTranscription) { _, _ in reload() }
     }
 
+    private func retentionName(_ days: Int) -> String {
+        switch days {
+        case 0: return "Until I delete them"
+        case 1: return "1 day"
+        default: return "\(days) days"
+        }
+    }
+
     private var abbreviatedPath: String {
         Settings.shared.transcriptDirectory.replacingOccurrences(of: NSHomeDirectory(), with: "~")
     }
@@ -518,8 +535,7 @@ private struct HistoryPanel: View {
     }
 
     private func copy(_ record: (date: Date, text: String, path: String)) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(record.text, forType: .string)
+        writePrivateText(record.text, to: .general)
         Feedback.pop()
         copiedPath = record.path
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { if copiedPath == record.path { copiedPath = nil } }

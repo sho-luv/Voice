@@ -223,3 +223,48 @@ private final class Flag {
         value = newValue
     }
 }
+
+/// The recording, held in memory only.
+///
+/// Through 4.0.2 (and pre-release 4.0.4 builds) the capture was appended to `$TMPDIR/voice_<id>.wav` and read back by path,
+/// so any process running as the user could read the microphone audio while it was being
+/// recorded, or replace the file and have Voice transcribe and type its audio instead. Nothing
+/// touches the disk now. 16 kHz mono Int16 is 32 KB a second: the longest hands-free
+/// recording (30 minutes) is about 58 MB.
+final class RecordingBuffer {
+    private let lock = NSLock()
+    private var samples: [Int16] = []
+
+    init() {
+        samples.reserveCapacity(Int(AudioCapture.sampleRate) * 30)
+    }
+
+    /// Called on the capture queue for every buffer.
+    func append(_ frames: UnsafePointer<Int16>, count: Int) {
+        guard count > 0 else { return }
+        lock.lock()
+        samples.append(contentsOf: UnsafeBufferPointer(start: frames, count: count))
+        lock.unlock()
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return samples.count
+    }
+
+    /// The recording as floats in [-1, 1], for the recognizer.
+    func floatSamples() -> [Float] {
+        lock.lock()
+        defer { lock.unlock() }
+        return samples.map { Float($0) / 32768.0 }
+    }
+
+    /// Overwrites and drops the audio. Called as soon as it has been converted or discarded.
+    func wipe() {
+        lock.lock()
+        for i in samples.indices { samples[i] = 0 }
+        samples.removeAll()
+        lock.unlock()
+    }
+}

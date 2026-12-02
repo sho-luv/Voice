@@ -9,6 +9,8 @@ import AVFoundation
 import CoreAudio
 import SceneKit
 import Security  // SecItemDelete: one-time purge of the old license key
+import CryptoKit
+import Carbon.HIToolbox  // IsSecureEventInputEnabled: never keep what was typed into a password field
 
 // MARK: - App State
 
@@ -55,6 +57,7 @@ class Settings {
             "overlayShowWindowTitle": false,
             "overlayShowTimer": true,
         ])
+        Settings.migrateTranscriptDefaults(defaults)
         migrateLegacyAISettings()
         purgeLegacyLicensingData()
         migrateSpeechModelSetting()
@@ -192,21 +195,89 @@ class Settings {
         set { defaults.set(newValue, forKey: "overlaySensitivity") }
     }
 
+    // Transcripts. Since the security pass after 4.0.2, a new install keeps none (saveTranscripts off) and, if turned on,
+    // keeps them in Application Support (not ~/Documents, which iCloud Drive may sync) for 30
+    // days. Installs from before keep what they had: on, in ~/Documents/Voice Transcripts,
+    // forever, until the person changes it. Nothing is moved or deleted by the upgrade.
+
+    static let legacyTranscriptDirectory = NSHomeDirectory() + "/Documents/Voice Transcripts"
+    static let defaultTranscriptDirectory = NSHomeDirectory() + "/Library/Application Support/Voice/Transcripts"
+    /// Choices for "Keep transcripts", in days; 0 keeps them until deleted by hand.
+    static let retentionChoices = [1, 7, 30, 90, 0]
+
+    /// Pins the old behaviour for an existing install and the new defaults for a fresh one,
+    /// once. An install is "existing" if an earlier version left anything in its defaults:
+    /// every 3.3+ launch writes licensingDataPurged, and onboarding writes onboardingComplete.
+    static func migrateTranscriptDefaults(_ defaults: UserDefaults) {
+        guard !defaults.bool(forKey: "transcriptDefaultsMigrated") else { return }
+        let existing = defaults.object(forKey: "licensingDataPurged") != nil
+            || defaults.object(forKey: "onboardingComplete") != nil
+        if existing {
+            if defaults.object(forKey: "saveTranscripts") == nil { defaults.set(true, forKey: "saveTranscripts") }
+            if (defaults.string(forKey: "transcriptDirectory") ?? "").isEmpty {
+                defaults.set(legacyTranscriptDirectory, forKey: "transcriptDirectory")
+            }
+            if defaults.object(forKey: "transcriptRetentionDays") == nil { defaults.set(0, forKey: "transcriptRetentionDays") }
+        } else {
+            if defaults.object(forKey: "saveTranscripts") == nil { defaults.set(false, forKey: "saveTranscripts") }
+            if defaults.object(forKey: "transcriptRetentionDays") == nil { defaults.set(30, forKey: "transcriptRetentionDays") }
+        }
+        defaults.set(true, forKey: "transcriptDefaultsMigrated")
+    }
+
     var saveTranscripts: Bool {
-        get { defaults.object(forKey: "saveTranscripts") == nil ? true : defaults.bool(forKey: "saveTranscripts") }
+        get { defaults.bool(forKey: "saveTranscripts") }
         set { defaults.set(newValue, forKey: "saveTranscripts") }
     }
 
     var transcriptDirectory: String {
         get {
             let val = defaults.string(forKey: "transcriptDirectory") ?? ""
-            if val.isEmpty {
-                let defaultDir = NSHomeDirectory() + "/Documents/Voice Transcripts"
-                return defaultDir
-            }
-            return val
+            return val.isEmpty ? Settings.defaultTranscriptDirectory : val
         }
         set { defaults.set(newValue, forKey: "transcriptDirectory") }
+    }
+
+    /// Days to keep saved transcripts; 0 = until deleted by hand.
+    var transcriptRetentionDays: Int {
+        get { defaults.object(forKey: "transcriptRetentionDays") == nil ? 30 : max(0, defaults.integer(forKey: "transcriptRetentionDays")) }
+        set {
+            defaults.set(max(0, newValue), forKey: "transcriptRetentionDays")
+            pruneTranscripts()
+        }
+    }
+
+    /// Voice's own transcript names: voice_yyyy-MM-dd_HH-mm-ss.txt. Retention only ever
+    /// deletes files with this name, so pointing the folder at an existing one is safe.
+    static func isVoiceTranscriptName(_ name: String) -> Bool {
+        name.range(of: #"^voice_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.txt$"#, options: .regularExpression) != nil
+    }
+
+    /// Deletes Voice transcripts older than the retention period from `directory`.
+    /// Returns how many were deleted.
+    @discardableResult
+    static func pruneTranscripts(in directory: String, olderThanDays days: Int, now: Date = Date()) -> Int {
+        guard days > 0 else { return 0 }
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: directory) else { return 0 }
+        let cutoff = now.addingTimeInterval(-Double(days) * 86_400)
+        var removed = 0
+        for name in names where isVoiceTranscriptName(name) {
+            let path = (directory as NSString).appendingPathComponent(name)
+            guard let attrs = try? fm.attributesOfItem(atPath: path),
+                  attrs[.type] as? FileAttributeType == .typeRegular,
+                  let modified = attrs[.modificationDate] as? Date, modified < cutoff else { continue }
+            if (try? fm.removeItem(atPath: path)) != nil { removed += 1 }
+        }
+        return removed
+    }
+
+    func pruneTranscripts() {
+        let dir = transcriptDirectory
+        let days = transcriptRetentionDays
+        DispatchQueue.global(qos: .utility).async {
+            Settings.pruneTranscripts(in: dir, olderThanDays: days)
+        }
     }
 
     func saveTranscript(_ text: String) {
@@ -222,16 +293,27 @@ class Settings {
         }
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         let filename = "voice_\(formatter.string(from: Date())).txt"
         let path = (dir as NSString).appendingPathComponent(filename)
+        // Created owner-only from the first byte (no window with the umask's permissions).
+        guard let data = text.data(using: .utf8) else { return }
+        let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            NSLog("Voice: failed to save transcript (errno %d)", errno)
+            return
+        }
+        fchmod(fd, 0o600)
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         do {
-            try text.write(toFile: path, atomically: true, encoding: .utf8)
-            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+            try handle.write(contentsOf: data)
+            try handle.close()
         } catch {
             NSLog("Voice: failed to save transcript: %@", error.localizedDescription)
             return
         }
         NSLog("Voice: saved transcript to %@", path)
+        pruneTranscripts()
     }
 
     private var transcriptCache: [String: (modified: Date, size: UInt64, text: String)] = [:]
@@ -281,7 +363,7 @@ class Settings {
             "aiCustomPrompt", "customVocabulary", "micDeviceUID", "overlayShowAppName", "overlayShowAppIcon",
             "overlayShowWindowTitle", "overlayShowTimer",
             "overlayEnabled", "overlayBackgroundOpacity", "overlayFontSize",
-            "overlaySensitivity", "saveTranscripts", "transcriptDirectory"
+            "overlaySensitivity", "saveTranscripts", "transcriptDirectory", "transcriptRetentionDays"
         ]
         for key in keysToReset {
             defaults.removeObject(forKey: key)
@@ -460,6 +542,15 @@ struct AppContext {
     let appName: String
     let windowTitle: String
     let fieldRole: String
+    /// The focused element is a password field, or secure input is on (see secureInputActive).
+    var isSecureField = false
+
+    /// Secure input is on: a password field anywhere has asked macOS to keep keystrokes
+    /// private (Terminal does this at sudo prompts too). It is system-wide, so another app's
+    /// password field also counts; when in doubt, Voice keeps nothing.
+    static func secureInputActive() -> Bool {
+        IsSecureEventInputEnabled()
+    }
 
     static func current() -> AppContext {
         let systemWide = AXUIElementCreateSystemWide()
@@ -467,6 +558,7 @@ struct AppContext {
         var appName = "Unknown"
         var windowTitle = ""
         var fieldRole = ""
+        var secureField = false
 
         if AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute as CFString, &focusedApp) == .success,
            let app = focusedApp {
@@ -494,25 +586,58 @@ struct AppContext {
                    let role = roleValue as? String {
                     fieldRole = role
                 }
+                var subroleValue: AnyObject?
+                if AXUIElementCopyAttributeValue(element as! AXUIElement, kAXSubroleAttribute as CFString, &subroleValue) == .success,
+                   let subrole = subroleValue as? String, subrole == (kAXSecureTextFieldSubrole as String) {
+                    secureField = true
+                }
             }
         }
 
-        return AppContext(appName: appName, windowTitle: windowTitle, fieldRole: fieldRole)
+        return AppContext(appName: appName, windowTitle: windowTitle, fieldRole: fieldRole,
+                          isSecureField: secureField || secureInputActive())
     }
 }
 
+/// The only place an update may be downloaded from: this repository's GitHub releases.
+let trustedUpdatePathPrefix = "/sho-luv/Voice/releases/download/"
+
+/// The appcast's "url", accepted only as https://github.com/sho-luv/Voice/releases/download/...
+/// (no user info, no other port, no query or fragment, no dot segments). Through 4.0.2 any
+/// github.com or *.faradaysoft.com URL passed, so whoever controlled the appcast could offer
+/// any Developer-ID-signed DMG.
 func trustedUpdateDownloadURL(_ value: String) -> URL? {
     guard let components = URLComponents(string: value),
           components.scheme?.lowercased() == "https",
           components.user == nil,
           components.password == nil,
           components.port == nil || components.port == 443,
-          let host = components.host?.lowercased() else { return nil }
-    let allowed = host == "github.com"
-        || host == "faradaysoft.com"
-        || host.hasSuffix(".githubusercontent.com")
-        || host.hasSuffix(".faradaysoft.com")
-    return allowed ? components.url : nil
+          components.query == nil,
+          components.fragment == nil,
+          components.host?.lowercased() == "github.com" else { return nil }
+    let path = components.percentEncodedPath
+    guard path.hasPrefix(trustedUpdatePathPrefix),
+          path.count > trustedUpdatePathPrefix.count,
+          !path.contains("%"),
+          !path.split(separator: "/").contains(where: { $0 == ".." || $0 == "." }) else { return nil }
+    return components.url
+}
+
+/// The appcast's optional "sha256": 64 hex digits, lowercased. Present but malformed is an
+/// error (nil); absent is "" (the download is handed to the browser as before).
+func appcastSHA256(_ json: [String: Any]) -> String? {
+    guard let value = json["sha256"] else { return "" }
+    guard let hex = value as? String, hex.count == 64,
+          hex.allSatisfy({ $0.isHexDigit }) else { return nil }
+    return hex.lowercased()
+}
+
+struct UpdateFailure: Error { let message: String }
+
+/// Hosts a release download may redirect to (GitHub serves release assets from these).
+func trustedUpdateRedirectHost(_ host: String?) -> Bool {
+    guard let host = host?.lowercased() else { return false }
+    return host == "github.com" || host.hasSuffix(".githubusercontent.com")
 }
 
 // MARK: - Shared Cleanup Prompt
@@ -1222,6 +1347,36 @@ class OverlayContentView: NSView {
     }
 }
 
+// MARK: - Private pasteboard writes
+
+/// Markers from nspasteboard.org that clipboard managers (Maccy, Paste, Raycast, Alfred,
+/// 1Password's own clipboard handling, ...) honor: transient = about to be replaced, don't
+/// record it; concealed = sensitive, don't show or store it.
+let pasteboardPrivacyMarkers: [NSPasteboard.PasteboardType] = [
+    NSPasteboard.PasteboardType("org.nspasteboard.TransientType"),
+    NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"),
+]
+
+/// Clears the pasteboard for dictated text: this Mac only (not Universal Clipboard).
+func preparePrivatePasteboard(_ pasteboard: NSPasteboard) {
+    pasteboard.prepareForNewContents(with: .currentHostOnly)
+}
+
+/// Marks an item as private before it is written.
+func markPrivate(_ item: NSPasteboardItem) {
+    for marker in pasteboardPrivacyMarkers { item.setData(Data(), forType: marker) }
+}
+
+/// Every write of dictated or transcript text goes through here or clipboardPasteFallback:
+/// this Mac only, transient and concealed.
+func writePrivateText(_ text: String, to pasteboard: NSPasteboard) {
+    preparePrivatePasteboard(pasteboard)
+    let item = NSPasteboardItem()
+    item.setString(text, forType: .string)
+    markPrivate(item)
+    pasteboard.writeObjects([item])
+}
+
 // MARK: - Text Injector (Accessibility API)
 
 // Delayed clipboard provider — matches Wispr Flow's NSPasteboardItemDataProvider approach.
@@ -1262,7 +1417,31 @@ class TextInjector {
         "co.zeit.hyper",
         "dev.warp.Warp-Stable",
         "net.kovidgoyal.kitty",
+        "com.mitchellh.ghostty",
+        "dev.warp.Warp",
+        "org.tabby",
     ]
+
+    /// Text for a terminal: one line of printable text. Line breaks become spaces (a pasted
+    /// newline runs the command in a shell without bracketed paste), and every other control
+    /// character is dropped: C0 (including ESC, which starts terminal escape sequences), DEL,
+    /// and C1 (0x80-0x9F, which some terminals also read as escape sequences).
+    static func terminalSafe(_ text: String) -> String {
+        var out = String.UnicodeScalarView()
+        var lastWasSpace = false
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if v == 0x0A || v == 0x0D || v == 0x09 || v == 0x0B || v == 0x0C || v == 0x85 || v == 0x2028 || v == 0x2029 {
+                if !lastWasSpace { out.append(" ") }
+                lastWasSpace = true
+                continue
+            }
+            if v < 0x20 || v == 0x7F || (0x80...0x9F).contains(v) { continue }
+            out.append(scalar)
+            lastWasSpace = (v == 0x20)
+        }
+        return String(out).trimmingCharacters(in: .whitespaces)
+    }
 
     func injectText(_ text: String) {
         let frontApp = NSWorkspace.shared.frontmostApplication
@@ -1272,7 +1451,9 @@ class TextInjector {
         // For terminals, always use clipboard paste — AX "succeeds" but doesn't actually type
         if TextInjector.terminalBundleIDs.contains(bundleID) {
             NSLog("Voice: terminal detected, using clipboard paste")
-            clipboardPasteFallback(text)
+            let safe = TextInjector.terminalSafe(text)
+            guard !safe.isEmpty else { return }
+            clipboardPasteFallback(safe)
             return
         }
 
@@ -1358,9 +1539,10 @@ class TextInjector {
         let provider = DelayedClipboardProvider(text: text)
         activeProvider = provider  // prevent ARC release
 
-        pasteboard.clearContents()
+        preparePrivatePasteboard(pasteboard)
         let item = NSPasteboardItem()
         item.setDataProvider(provider, forTypes: [.string])
+        markPrivate(item)
         pasteboard.writeObjects([item])
         NSLog("Voice: clipboard ready (%d chars)", text.count)
 
@@ -1418,47 +1600,13 @@ class TextInjector {
     }
 }
 
-// MARK: - WAV Header Writer
-
-func writeWAVHeader(to handle: FileHandle, dataSize: UInt32) {
-    var header = Data()
-    // RIFF chunk
-    header.append(contentsOf: "RIFF".utf8)
-    var chunkSize = UInt32(36 + dataSize).littleEndian
-    header.append(Data(bytes: &chunkSize, count: 4))
-    header.append(contentsOf: "WAVE".utf8)
-    // fmt sub-chunk
-    header.append(contentsOf: "fmt ".utf8)
-    var subchunk1Size = UInt32(16).littleEndian
-    header.append(Data(bytes: &subchunk1Size, count: 4))
-    var audioFormat = UInt16(1).littleEndian  // PCM
-    header.append(Data(bytes: &audioFormat, count: 2))
-    var numChannels = UInt16(1).littleEndian  // mono
-    header.append(Data(bytes: &numChannels, count: 2))
-    var sampleRate = UInt32(16000).littleEndian
-    header.append(Data(bytes: &sampleRate, count: 4))
-    var byteRate = UInt32(32000).littleEndian  // 16000 * 1 * 2
-    header.append(Data(bytes: &byteRate, count: 4))
-    var blockAlign = UInt16(2).littleEndian  // 1 * 2
-    header.append(Data(bytes: &blockAlign, count: 2))
-    var bitsPerSample = UInt16(16).littleEndian
-    header.append(Data(bytes: &bitsPerSample, count: 2))
-    // data sub-chunk
-    header.append(contentsOf: "data".utf8)
-    var dataChunkSize = dataSize.littleEndian
-    header.append(Data(bytes: &dataChunkSize, count: 4))
-    handle.seek(toFileOffset: 0)
-    handle.write(header)
-}
-
-// Peak-normalize a 16kHz mono Int16 PCM WAV file in place. This was the app's only
-// audio preparation through 4.0.2. `Voice --bench` measured it as no change for either
-// model, and AudioPrep replaced it; it stays only so `--bench --prep old` can reproduce
-// the old numbers. Returns true on success; false leaves the file untouched.
+// Peak-normalize a 16kHz mono Int16 PCM WAV (44-byte header) in memory. This was the app's
+// only audio preparation through 4.0.2. `Voice --bench` measured it as no change for either
+// model, and AudioPrep replaced it; it stays only so `--bench --prep old` can reproduce the
+// old numbers, now without a temporary copy on disk. Returns true if `data` was changed.
 @discardableResult
-func normalizeWavFile(at path: String) -> Bool {
-    guard var data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-          data.count > 44 else { return false }
+func normalizeWavData(_ data: inout Data) -> Bool {
+    guard data.count > 44 else { return false }
 
     let headerSize = 44
     let sampleBytes = data.count - headerSize
@@ -1498,13 +1646,7 @@ func normalizeWavFile(at path: String) -> Bool {
             base[i] = Int16(v)
         }
     }
-
-    do {
-        try data.write(to: URL(fileURLWithPath: path))
-        return true
-    } catch {
-        return false
-    }
+    return true
 }
 
 // Build a short initial prompt for Whisper that biases the decoder toward
@@ -1538,15 +1680,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     var audioCapture: AudioCapture?          // running capture, main thread only
     private var pendingCapture: AudioCapture? // capture that is still starting
     var isRestartingEngine = false
-    var audioFileHandle: FileHandle?
-    var audioDataSize: UInt32 = 0
-    // Set on the capture queue, read in endCapture's finish after the last buffer, like audioDataSize.
-    private var captureWriteFailed = false
+    /// The recording in progress, in memory only (see RecordingBuffer). Main thread owns the
+    /// reference; the capture queue appends to the instance it was handed at start.
+    var recording: RecordingBuffer?
+    /// Secure input (a password field) was active when the recording started.
+    private var secureInputAtStart = false
     var currentAudioLevel: Float = 0.0  // Exposed for waveform overlay
     var zeroBufferCount: Int = 0
     var zeroSignalWarningShown: Bool = false
     var silentMicFallbackTried = false
-    var audioFile: String?
     var previousApp: NSRunningApplication?  // saved before recording to refocus for paste
 
     /// `-screen <name>` launch argument: open one window for screenshot QA and
@@ -1582,6 +1724,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         NSAppleEventManager.shared().setEventHandler(
             self, andSelector: #selector(handleURLEvent(_:with:)),
             forEventClass: AEEventClass(kInternetEventClass), andEventID: AEEventID(kAEGetURL))
+    }
+
+    /// True if the process `pid` is signed so that it satisfies this app's designated
+    /// requirement (same Developer ID team and bundle ID for a release build).
+    static func isGenuineVoice(pid: pid_t) -> Bool {
+        var selfCode: SecCode?
+        var selfStatic: SecStaticCode?
+        var requirement: SecRequirement?
+        guard SecCodeCopySelf([], &selfCode) == errSecSuccess, let selfCode,
+              SecCodeCopyStaticCode(selfCode, [], &selfStatic) == errSecSuccess, let selfStatic,
+              SecCodeCopyDesignatedRequirement(selfStatic, [], &requirement) == errSecSuccess,
+              let requirement else { return false }
+        var other: SecCode?
+        let attributes = [kSecGuestAttributePid: NSNumber(value: pid)] as CFDictionary
+        guard SecCodeCopyGuestWithAttributes(nil, attributes, [], &other) == errSecSuccess, let other else { return false }
+        return SecCodeCheckValidity(other, [], requirement) == errSecSuccess
     }
 
     @objc private func handleURLEvent(_ event: NSAppleEventDescriptor, with reply: NSAppleEventDescriptor) {
@@ -1622,8 +1780,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         // Prevent duplicate instances — if another Voice is already running, quit silently
         let myPid = ProcessInfo.processInfo.processIdentifier
         let bundleID = Bundle.main.bundleIdentifier ?? "com.faradaysoft.voice"
+        // The bundle ID alone proves nothing (any app can claim it); only quit for a process
+        // whose code signature satisfies this app's own designated requirement.
         let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-            .filter { $0.processIdentifier != myPid && !$0.isTerminated }
+            .filter { $0.processIdentifier != myPid && !$0.isTerminated && Self.isGenuineVoice(pid: $0.processIdentifier) }
         if !others.isEmpty {
             NSLog("Voice: another instance already running (pid %d), quitting", others[0].processIdentifier)
             NSApplication.shared.terminate(nil)
@@ -1722,6 +1882,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         supportItem.target = self
         supportItem.image = NSImage(systemSymbolName: "heart", accessibilityDescription: nil)
         menu.addItem(supportItem)
+        let aboutItem = NSMenuItem(title: "About Voice", action: #selector(openAbout), keyEquivalent: "")
+        aboutItem.target = self
+        aboutItem.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)
+        menu.addItem(aboutItem)
         let updateItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
         updateItem.target = self
         menu.addItem(updateItem)
@@ -1742,9 +1906,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         }
     }
 
-    /// Screenshot QA: `Voice -screen home|onboarding|look|support|thanks|download [-theme id] [-shot out.png]`.
+    /// Screenshot QA: `Voice -screen home|onboarding|look|support|thanks|about|download [-theme id] [-shot out.png]`.
     private func openPreview(_ screen: String) {
         switch screen {
+        case "about":
+            AppWindows.shared.showHome(route: .about)
         case "onboarding":
             AppWindows.shared.showOnboarding(rerun: true)
         case "look":
@@ -1799,6 +1965,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     private func finishLaunchSetup() {
         inputMonitor.reloadHotkey()
+        Settings.shared.pruneTranscripts()
         // During onboarding, skip everything that touches Accessibility —
         // AXIsProcessTrusted() can trigger the system dialog on macOS Sequoia.
         // The onboarding completion handler will start these.
@@ -2070,18 +2237,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
         // The microphone is asked to start before anything is drawn or played: it takes
         // the longest to come up, and every millisecond it is late is a clipped first word.
-        // WAV with a 44-byte placeholder header, finalized in endCapture.
-        let tempFile = NSTemporaryDirectory() + "voice_\(ProcessInfo.processInfo.globallyUniqueString).wav"
-        audioFile = tempFile
-        FileManager.default.createFile(atPath: tempFile, contents: Data(count: 44))
-        guard let handle = FileHandle(forWritingAtPath: tempFile) else {
-            abortCapture("Failed to create audio file")
-            return
-        }
-        handle.seek(toFileOffset: 44)
-        audioFileHandle = handle
-        audioDataSize = 0
-        captureWriteFailed = false
+        // The audio is kept in memory and never written to disk.
+        recording = RecordingBuffer()
+        secureInputAtStart = AppContext.secureInputActive()
 
         startCaptureEngine()
 
@@ -2101,10 +2259,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         pendingCapture = nil
         audioCapture?.stop(completion: nil)
         audioCapture = nil
-        audioFileHandle?.closeFile()
-        audioFileHandle = nil
-        if let file = audioFile { cleanup(file) }
-        audioFile = nil
+        recording?.wipe()
+        recording = nil
         appState = .idle
         inputMonitor.setRecording(false)
         inputMonitor.setPopo(false)
@@ -2123,31 +2279,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         audioCapture = nil
         pendingCapture = nil
 
-        // The WAV is finalized only after the queue has delivered its last buffer (or the
-        // stop watchdog gave up), so a buffer in flight can't land after the header is written.
+        // The recording is taken only after the queue has delivered its last buffer (or the
+        // stop watchdog gave up), so a buffer in flight can't land after it is read.
         let finish: () -> Void = { [self] in
-            if transcribe, let handle = audioFileHandle {
-                writeWAVHeader(to: handle, dataSize: audioDataSize)
-            }
-            audioFileHandle?.closeFile()
-            audioFileHandle = nil
+            let taken = recording
+            recording = nil
+            let secure = secureInputAtStart
             if Settings.shared.soundsEnabled { playSound(sound) }
 
-            guard transcribe else {
-                if let file = audioFile { cleanup(file) }
-                audioFile = nil
+            guard transcribe, let taken else {
+                taken?.wipe()
                 appState = .idle
                 updateIcon()
                 hideOverlay()
-                return
-            }
-
-            // A failed write leaves a hole in the recording; transcribing it would type a
-            // sentence with words missing (4.0.2 behaviour, kept on the AudioQueue path).
-            guard !captureWriteFailed else {
-                if let file = audioFile { cleanup(file) }
-                audioFile = nil
-                finishProcessing(error: "Audio capture could not keep up. Please try again.")
                 return
             }
 
@@ -2155,7 +2299,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             updateIcon()
             showOverlay(state: .transcribing)
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.transcribeAndProcess()
+                self?.transcribeAndProcess(taken, secureInputAtStart: secure)
             }
         }
         guard let capture = capture else {
@@ -2186,15 +2330,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     }
 
     // Starts microphone capture on the selected mic (system default if none, or if it has
-    // disappeared), appending 16 kHz mono Int16 to audioFileHandle. Everything that touches
+    // disappeared), appending 16 kHz mono Int16 to the in-memory recording. Everything that touches
     // CoreAudio runs off the main thread with a watchdog: a failure or a timeout aborts the
     // capture with a notification instead of freezing the hotkey. See AudioCapture.swift.
     private func startCaptureEngine(deviceUID: String? = nil) {
         let mic = deviceUID ?? Settings.shared.micDeviceUID
         let capture = AudioCapture(deviceUID: mic)
         pendingCapture = capture
+        let target = recording
         capture.start(onBuffer: { [weak self] samples, frameCount in
-            self?.handleCapturedAudio(samples, frameCount: frameCount)
+            self?.handleCapturedAudio(samples, frameCount: frameCount, into: target)
         }, completion: { [weak self] error in
             guard let self = self else { return }
             var stillWanted = false
@@ -2221,18 +2366,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         })
     }
 
-    // Runs on the capture queue. File writes stay here, as the old tap did; UI hops to main.
-    private func handleCapturedAudio(_ samples: UnsafePointer<Int16>, frameCount: Int) {
-        // Throwing write: the legacy write(_:) raises an ObjC exception on a full disk.
-        if let handle = audioFileHandle, !captureWriteFailed {
-            do {
-                try handle.write(contentsOf: Data(bytes: UnsafeRawPointer(samples), count: frameCount * 2))
-                audioDataSize += UInt32(frameCount * 2)
-            } catch {
-                captureWriteFailed = true
-                NSLog("Voice: recording write failed: %@", error.localizedDescription)
-            }
-        }
+    // Runs on the capture queue. Appends to the recording it was started for; UI hops to main.
+    private func handleCapturedAudio(_ samples: UnsafePointer<Int16>, frameCount: Int, into target: RecordingBuffer?) {
+        target?.append(samples, count: frameCount)
 
         // RMS level for the waveform overlay
         var sum: Float = 0
@@ -2300,31 +2436,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     // MARK: - Transcription & Processing
 
-    func transcribeAndProcess() {
-        guard let audioFile = audioFile else {
-            finishProcessing(error: "No audio file")
-            return
-        }
+    /// Shortest recording worth transcribing: the old 1000-byte WAV minimum (44-byte header + 478 samples).
+    static let minimumRecordingSamples = 478
 
-        guard FileManager.default.fileExists(atPath: audioFile),
-              let attrs = try? FileManager.default.attributesOfItem(atPath: audioFile),
-              let size = attrs[.size] as? Int, size > 1000 else {
+    func transcribeAndProcess(_ recording: RecordingBuffer, secureInputAtStart: Bool) {
+        guard recording.count > Self.minimumRecordingSamples else {
+            recording.wipe()
             finishProcessing(error: "Recording too short")
-            cleanup(audioFile)
             return
         }
 
         // Capture active-app context once and reuse for both whisper biasing
         // and the downstream LLM cleanup pass.
         let appContext = AppContext.current()
+        let secure = secureInputAtStart || appContext.isSecureField
 
-        let samples = loadPCM16Wav(at: audioFile)
-        // Audio is in memory now — don't leave the recording on disk.
-        cleanup(audioFile)
-        guard let samples, !samples.isEmpty else {
-            finishProcessing(error: "Recording too short")
-            return
-        }
+        let samples = recording.floatSamples()
+        recording.wipe()
 
         let model = Settings.shared.speechModel
         guard model.isInstalled else {
@@ -2377,16 +2505,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         }
         DispatchQueue.main.async { [weak self] in
             self?.refocusAndInject(finalText)
-            self?.finishProcessing(text: finalText)
+            self?.finishProcessing(text: finalText, secure: secure)
         }
     }
 
-    func finishProcessing(text: String? = nil, error: String? = nil) {
+    /// `secure`: the text went into a password field (or secure input was on). It is typed,
+    /// but not kept: no saved transcript, no "Paste Last", no history, no preview on screen.
+    func finishProcessing(text: String? = nil, error: String? = nil, secure: Bool = false) {
         DispatchQueue.main.async { [weak self] in
             self?.appState = .idle
             self?.updateIcon()
 
-            if let text = text {
+            if text != nil, secure {
+                self?.lastTranscription = nil
+                NSLog("Voice: secure input field, transcript not kept")
+                self?.showOverlay(state: .done("Typed into a secure field (not saved)"))
+                self?.autoDismissOverlay(after: 1.5)
+                if Settings.shared.soundsEnabled { self?.playSound("Glass") }
+            } else if let text = text {
                 self?.lastTranscription = text
                 AppModel.shared.lastTranscription = text
                 Settings.shared.saveTranscript(text)
@@ -2422,10 +2558,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     }
 
     // MARK: - Utilities
-
-    func cleanup(_ path: String) {
-        try? FileManager.default.removeItem(atPath: path)
-    }
 
     /// Recording cues, synthesized by the design system (Feedback) instead of
     /// afplay-ing system sounds. The names are the old system-sound names, kept
@@ -2472,6 +2604,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         AppWindows.shared.showHome(route: .support)
     }
 
+    @objc func openAbout() {
+        AppWindows.shared.showHome(route: .about)
+    }
+
     // NSMenuDelegate — rebuild mic submenu each time menu opens
     func menuNeedsUpdate(_ menu: NSMenu) {
         for item in menu.items {
@@ -2510,10 +2646,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             if Settings.shared.soundsEnabled { playSound("Basso") }
             return
         }
-        // Put text on clipboard immediately (user can also manually Cmd+V)
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+        // Put text on clipboard immediately (user can also manually Cmd+V): this Mac only,
+        // marked so clipboard managers don't keep it.
+        writePrivateText(text, to: .general)
         // Wait for menu to close and focus to return, then inject
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             self?.textInjector.injectText(text)
@@ -2533,7 +2668,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let latestVersion = json["version"] as? String,
                       let downloadURLString = json["url"] as? String,
-                      let downloadURL = trustedUpdateDownloadURL(downloadURLString) else {
+                      let downloadURL = trustedUpdateDownloadURL(downloadURLString),
+                      let expectedSHA256 = appcastSHA256(json) else {
                     let alert = NSAlert()
                     alert.messageText = "Update Check Failed"
                     alert.informativeText = "Could not reach the update server. Please try again later."
@@ -2567,13 +2703,66 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
                     alert.addButton(withTitle: "Later")
                     alert.alertStyle = .informational
                     if alert.runModal() == .alertFirstButtonReturn {
-                        NSWorkspace.shared.open(downloadURL)
+                        if expectedSHA256.isEmpty {
+                            NSWorkspace.shared.open(downloadURL)
+                        } else {
+                            self.downloadVerifiedUpdate(from: downloadURL, version: latestVersion, sha256: expectedSHA256)
+                        }
                     }
                 } else {
                     let alert = NSAlert()
                     alert.messageText = "You're Up to Date"
                     alert.informativeText = "Voice \(currentVersion) is the latest version."
                     alert.alertStyle = .informational
+                    alert.runModal()
+                }
+            }
+        }.resume()
+    }
+
+    /// Downloads the DMG into memory, checks it against the appcast's SHA-256, then writes it to
+    /// ~/Downloads (never over an existing file) and opens it. The browser isn't involved, so
+    /// the bytes opened are the bytes checked. Gatekeeper still checks the signature on open.
+    func downloadVerifiedUpdate(from url: URL, version: String, sha256 expected: String) {
+        showNotification(title: "Voice", body: "Downloading Voice \(version)...")
+        let maxBytes = 512 * 1_048_576
+        URLSession.shared.dataTask(with: url) { data, response, error in
+            let result: Result<URL, UpdateFailure> = {
+                guard error == nil, let http = response as? HTTPURLResponse, http.statusCode == 200,
+                      http.url?.scheme?.lowercased() == "https", trustedUpdateRedirectHost(http.url?.host),
+                      let data, data.count > 0, data.count <= maxBytes else {
+                    return .failure(UpdateFailure(message: "The download failed. Please try again later."))
+                }
+                let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                guard digest == expected else {
+                    NSLog("Voice: update checksum mismatch")
+                    return .failure(UpdateFailure(message: "The download did not match the published checksum, so it was discarded."))
+                }
+                guard let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first else {
+                    return .failure(UpdateFailure(message: "Could not find the Downloads folder."))
+                }
+                var target = downloads.appendingPathComponent("Voice-\(version).dmg")
+                var n = 1
+                while FileManager.default.fileExists(atPath: target.path) {
+                    n += 1
+                    target = downloads.appendingPathComponent("Voice-\(version) (\(n)).dmg")
+                }
+                do {
+                    try data.write(to: target, options: [.withoutOverwriting])
+                } catch {
+                    return .failure(UpdateFailure(message: "Could not save the update: \(error.localizedDescription)"))
+                }
+                return .success(target)
+            }()
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let file):
+                    NSWorkspace.shared.open(file)
+                case .failure(let failure):
+                    let alert = NSAlert()
+                    alert.messageText = "Update Not Installed"
+                    alert.informativeText = failure.message
+                    alert.alertStyle = .warning
                     alert.runModal()
                 }
             }
@@ -2595,12 +2784,192 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         inputMonitor.stop()
         audioCapture?.stop(completion: nil)
         audioCapture = nil
-        audioFileHandle?.closeFile()
-        audioFileHandle = nil
-        if let file = audioFile {
-            cleanup(file)
-        }
+        recording?.wipe()
+        recording = nil
         NSApplication.shared.terminate(nil)
+    }
+}
+
+// MARK: - Security self-test
+
+/// Checks for the security fixes made after 4.0.2, run by `Voice --selftest` before the model battery.
+/// Each prints one line and returns the number of failures.
+enum SecuritySelfTest {
+    static func run() -> Int {
+        var failures = 0
+        func check(_ name: String, _ ok: Bool) {
+            print("  \(ok ? "ok  " : "FAIL") \(name)")
+            if !ok { failures += 1 }
+        }
+        print("\nSecurity checks:")
+
+        // Scratch folder for this run (private, removed at the end).
+        var template = Array((NSTemporaryDirectory() + "voice-selftest-XXXXXX").utf8CString)
+        guard let made = mkdtemp(&template) else {
+            print("  FAIL could not create a scratch folder")
+            return 1
+        }
+        let scratch = String(cString: made)
+        defer { try? FileManager.default.removeItem(atPath: scratch) }
+
+        // 1. The recording stays in memory.
+        let recording = RecordingBuffer()
+        let frames: [Int16] = [0, 16384, -32768, 32767]
+        frames.withUnsafeBufferPointer { recording.append($0.baseAddress!, count: $0.count) }
+        frames.withUnsafeBufferPointer { recording.append($0.baseAddress!, count: 2) }
+        let floats = recording.floatSamples()
+        check("recording buffer keeps samples in order", recording.count == 6 && floats[1] == 0.5 && floats[2] == -1 && floats[5] == 0.5)
+        recording.wipe()
+        check("recording buffer wipes", recording.count == 0)
+        let tmpWavs = ((try? FileManager.default.contentsOfDirectory(atPath: NSTemporaryDirectory())) ?? [])
+            .filter { $0.hasPrefix("voice_") && $0.hasSuffix(".wav") }
+        print("       (voice_*.wav files in $TMPDIR right now: \(tmpWavs.count); this build never creates them)")
+
+        // 2 + 3. Models: read once without following symlinks, hashed, loaded from memory.
+        let model = scratch + "/model.bin"
+        let bytes = Data("voice selftest model".utf8)
+        FileManager.default.createFile(atPath: model, contents: bytes)
+        let hex = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        func status(_ path: String, _ sha: String, max: Int64 = 1024) -> ve_blob_status {
+            var st = VE_BLOB_OK
+            if let blob = ve_blob_load_verified(path, sha, max, &st) { ve_blob_free(blob) }
+            return st
+        }
+        check("verified blob: matching file loads", status(model, hex) == VE_BLOB_OK)
+        check("verified blob: uppercase hex accepted", status(model, hex.uppercased()) == VE_BLOB_OK)
+        check("verified blob: wrong checksum refused", status(model, String(repeating: "0", count: 64)) == VE_BLOB_MISMATCH)
+        let link = scratch + "/link.bin"
+        try? FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: model)
+        check("verified blob: symlink refused", status(link, hex) == VE_BLOB_MISSING)
+        check("verified blob: directory refused", status(scratch, hex) == VE_BLOB_MISSING)
+        check("verified blob: over size cap refused", status(model, hex, max: 4) == VE_BLOB_MISSING)
+        check("verified blob: missing file refused", status(scratch + "/none.bin", hex) == VE_BLOB_MISSING)
+
+        let saved = ModelCatalog.developerOverridesAllowed
+        setenv("VOICE_VAD_MODEL", model, 1)
+        ModelCatalog.developerOverridesAllowed = false
+        check("VOICE_VAD_MODEL ignored outside --bench", ModelCatalog.voiceActivityPath != model)
+        ModelCatalog.developerOverridesAllowed = true
+        check("VOICE_VAD_MODEL honored under --bench", ModelCatalog.voiceActivityPath == model)
+        ModelCatalog.developerOverridesAllowed = saved
+        unsetenv("VOICE_VAD_MODEL")
+        if let vad = ModelCatalog.voiceActivityPath {
+            check("bundled voice activity model matches its pinned checksum",
+                  status(vad, ModelCatalog.voiceActivitySHA256, max: ModelCatalog.voiceActivityBytes + 1) == VE_BLOB_OK)
+        } else {
+            print("       (no bundled voice activity model next to this binary; checksum not checked)")
+        }
+
+        // 4. Transcript defaults: new installs keep nothing; existing installs keep what they had.
+        func migrated(_ seed: [String: Any]) -> UserDefaults {
+            let suite = "com.faradaysoft.voice.selftest.\(UUID().uuidString)"
+            let d = UserDefaults(suiteName: suite)!
+            d.removePersistentDomain(forName: suite)
+            for (k, v) in seed { d.set(v, forKey: k) }
+            Settings.migrateTranscriptDefaults(d)
+            return d
+        }
+        func drop(_ d: UserDefaults) {
+            for key in d.dictionaryRepresentation().keys { d.removeObject(forKey: key) }
+        }
+        let fresh = migrated([:])
+        check("new install: transcripts off", fresh.object(forKey: "saveTranscripts") as? Bool == false)
+        check("new install: 30-day retention", fresh.integer(forKey: "transcriptRetentionDays") == 30)
+        check("new install: default folder is Application Support",
+              (fresh.string(forKey: "transcriptDirectory") ?? "").isEmpty
+              && Settings.defaultTranscriptDirectory.hasSuffix("/Library/Application Support/Voice/Transcripts"))
+        drop(fresh)
+        let old = migrated(["licensingDataPurged": true, "onboardingComplete": true])
+        check("existing install: transcripts stay on", old.bool(forKey: "saveTranscripts"))
+        check("existing install: folder stays ~/Documents/Voice Transcripts",
+              old.string(forKey: "transcriptDirectory") == Settings.legacyTranscriptDirectory)
+        check("existing install: kept until deleted", old.integer(forKey: "transcriptRetentionDays") == 0)
+        drop(old)
+        let optedOut = migrated(["licensingDataPurged": true, "saveTranscripts": false, "transcriptDirectory": "/tmp/mine"])
+        check("existing install: explicit choices untouched",
+              optedOut.bool(forKey: "saveTranscripts") == false && optedOut.string(forKey: "transcriptDirectory") == "/tmp/mine")
+        drop(optedOut)
+
+        check("transcript name pattern", Settings.isVoiceTranscriptName("voice_2026-11-22_10-11-12.txt")
+              && !Settings.isVoiceTranscriptName("notes.txt") && !Settings.isVoiceTranscriptName("voice_x.txt"))
+        let fm = FileManager.default
+        let oldFile = scratch + "/voice_2026-01-01_00-00-00.txt"
+        let newFile = scratch + "/voice_2026-11-22_00-00-00.txt"
+        let other = scratch + "/keep-me.txt"
+        for f in [oldFile, newFile, other] { fm.createFile(atPath: f, contents: Data("x".utf8)) }
+        let longAgo = Date().addingTimeInterval(-40 * 86_400)
+        try? fm.setAttributes([.modificationDate: longAgo], ofItemAtPath: oldFile)
+        try? fm.setAttributes([.modificationDate: longAgo], ofItemAtPath: other)
+        check("retention 0 deletes nothing", Settings.pruneTranscripts(in: scratch, olderThanDays: 0) == 0)
+        let removed = Settings.pruneTranscripts(in: scratch, olderThanDays: 30)
+        check("retention 30 deletes only old Voice transcripts",
+              removed == 1 && !fm.fileExists(atPath: oldFile) && fm.fileExists(atPath: newFile) && fm.fileExists(atPath: other))
+
+        // 5. Pasteboard writes: this Mac only, transient + concealed.
+        let board = NSPasteboard(name: NSPasteboard.Name("com.faradaysoft.voice.selftest.\(UUID().uuidString)"))
+        writePrivateText("secret words", to: board)
+        let types = Set(board.types ?? [])
+        check("pasteboard text written", board.string(forType: .string) == "secret words")
+        check("pasteboard marked transient and concealed", pasteboardPrivacyMarkers.allSatisfy { types.contains($0) })
+        board.releaseGlobally()
+
+        // 6. Update downloads: only this repo's releases; optional SHA-256.
+        let urlCases: [(String, Bool)] = [
+            ("https://github.com/sho-luv/Voice/releases/download/v4.0.2/Voice-4.0.2.dmg", true),
+            ("https://GitHub.com/sho-luv/Voice/releases/download/v4.0.5/Voice-4.0.5.dmg", true),
+            ("https://github.com/sho-luv/Voice/releases/download/", false),
+            ("https://github.com/evil/Voice/releases/download/v4.0.2/Voice.dmg", false),
+            ("https://github.com/sho-luv/Voice/releases/download/../../../evil/x.dmg", false),
+            ("https://github.com/sho-luv/Voice/releases/download/%2e%2e/x.dmg", false),
+            ("https://github.com/sho-luv/Voice/releases/download/v4/Voice.dmg?x=1", false),
+            ("https://github.com/sho-luv/Voice/releases/download/v4/Voice.dmg#frag", false),
+            ("https://objects.githubusercontent.com/github-production-release-asset/Voice.dmg", false),
+            ("https://faradaysoft.com/download/Voice.dmg", false),
+            ("http://github.com/sho-luv/Voice/releases/download/v4/Voice.dmg", false),
+            ("https://user@github.com/sho-luv/Voice/releases/download/v4/Voice.dmg", false),
+            ("https://github.com:444/sho-luv/Voice/releases/download/v4/Voice.dmg", false),
+            ("https://github.com.evil.example/sho-luv/Voice/releases/download/v4/Voice.dmg", false),
+            ("voice://thanks", false),
+        ]
+        for (value, expected) in urlCases where (trustedUpdateDownloadURL(value) != nil) != expected {
+            check("update URL \(value)", false)
+        }
+        check("update URL allowlist (\(urlCases.count) cases)", urlCases.allSatisfy { (trustedUpdateDownloadURL($0.0) != nil) == $0.1 })
+        let goodHash = String(repeating: "A", count: 64)
+        check("appcast sha256 absent is allowed", appcastSHA256([:]) == "")
+        check("appcast sha256 valid is lowercased", appcastSHA256(["sha256": goodHash]) == goodHash.lowercased())
+        check("appcast sha256 malformed is rejected",
+              appcastSHA256(["sha256": "abc"]) == nil && appcastSHA256(["sha256": 5]) == nil
+              && appcastSHA256(["sha256": String(repeating: "g", count: 64)]) == nil)
+        check("update redirect hosts", trustedUpdateRedirectHost("objects.githubusercontent.com")
+              && trustedUpdateRedirectHost("github.com") && !trustedUpdateRedirectHost("evil.com")
+              && !trustedUpdateRedirectHost("githubusercontent.com.evil.com"))
+
+        // 8. Terminal text is one printable line.
+        let terminalCases: [(String, String)] = [
+            ("ls -la\nrm -rf ~", "ls -la rm -rf ~"),
+            ("a\r\nb", "a b"),
+            ("echo \u{1B}[31mred\u{1B}[0m", "echo [31mred[0m"),
+            ("bell\u{07} and nul\u{00}", "bell and nul"),
+            ("c1\u{9B}2J csi", "c12J csi"),
+            ("tab\there", "tab here"),
+            ("line\u{2028}sep", "line sep"),
+            ("del\u{7F}ete", "delete"),
+            ("plain text, with punctuation.", "plain text, with punctuation."),
+            ("\n\n", ""),
+        ]
+        for (input, expected) in terminalCases where TextInjector.terminalSafe(input) != expected {
+            check("terminal text \(input.debugDescription) -> \(TextInjector.terminalSafe(input).debugDescription)", false)
+        }
+        check("terminal text sanitizer (\(terminalCases.count) cases)",
+              terminalCases.allSatisfy { TextInjector.terminalSafe($0.0) == $0.1 })
+
+        // 9. Duplicate instances are recognized by signature, not bundle ID.
+        check("this process satisfies its own designated requirement", AppDelegate.isGenuineVoice(pid: getpid()))
+        check("launchd (pid 1) is not Voice", !AppDelegate.isGenuineVoice(pid: 1))
+
+        print("Security checks: \(failures == 0 ? "passed" : "FAILED (\(failures))")")
+        return failures
     }
 }
 
@@ -2615,6 +2984,7 @@ enum VoiceMain {
 
     static func main() {
         if CommandLine.arguments.count > 1, CommandLine.arguments[1] == "--bench" {
+            ModelCatalog.developerOverridesAllowed = true
             exit(Bench.run(Array(CommandLine.arguments.dropFirst(2))))
         }
         if CommandLine.arguments.count > 1, CommandLine.arguments[1] == "--selftest" {

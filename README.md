@@ -66,7 +66,7 @@ When transcript saving is enabled, each finished transcription is written to a l
 - Choose the save directory
 - Turn transcript saving on or off
 
-Browse this from **Settings... > Transcription**. By default files are stored in `~/Documents/Voice Transcripts`.
+Browse this from **Settings... > Transcription**. Saving is off for new installs; turned on, files go in `~/Library/Application Support/Voice/Transcripts` (owner-only) and are deleted after 30 days, or after 1, 7 or 90 days, or kept until you delete them (**Keep transcripts**). Installs that predate this keep saving to `~/Documents/Voice Transcripts` with no automatic deletion until you change it; if iCloud Drive syncs Documents, that folder is synced too. Nothing dictated into a password field (or while macOS secure input is on) is saved.
 
 ## The Look
 
@@ -137,7 +137,7 @@ All settings persist across restarts via `UserDefaults` (`~/Library/Preferences/
 Voice automatically picks the best method for the active app:
 
 - **Most apps** (browsers, editors, chat) -- text is injected directly via the macOS Accessibility API. Instant, no clipboard involvement.
-- **Terminal apps** (iTerm2, Terminal, Alacritty, WezTerm, Kitty, Warp, Hyper) -- uses clipboard paste with simulated Cmd+V. Your original clipboard is saved beforehand and restored 500 ms later (turn this off in Settings > General).
+- **Terminal apps** (iTerm2, Terminal, Alacritty, WezTerm, Kitty, Ghostty, Warp, Tabby, Hyper) -- uses clipboard paste with simulated Cmd+V, as one line: line breaks become spaces and control characters are removed. Your original clipboard is saved beforehand and restored 500 ms later (turn this off in Settings > General). Dictated text on the clipboard stays on this Mac (no Universal Clipboard) and is marked so clipboard managers don't record it.
 
 This happens automatically. No configuration needed.
 
