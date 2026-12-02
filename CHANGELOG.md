@@ -2,11 +2,11 @@
 
 ## Unreleased
 
-<!-- DRAFT for 4.0.4: version number and wording still to be confirmed by Leon. -->
+## 4.0.4 - 2026-12-02
 
-### 4.0.4 (draft) - merges the voice2 recording-accuracy work into the 4.0.2 line
+Merges the voice2 recording-accuracy work into the 4.0.2 line.
 
-#### Fixed
+### Fixed
 
 - Voice no longer freezes when recording starts. Capture moved from AVAudioEngine to an AudioQueue
   (`AudioCapture.swift`) that runs off the main thread, with 5 s start and 3 s stop watchdogs. The old
@@ -18,7 +18,7 @@
 - If the microphone can't be restarted after it changes mid-recording (a Bluetooth headset connecting
   or dropping), what was already recorded is transcribed instead of discarded.
 
-#### Security and privacy (audit of 2026-11-22)
+### Security and privacy (audit of 2026-11-22)
 
 - The recording is kept in memory and never written to disk. Before, it was appended to
   `$TMPDIR/voice_<id>.wav` while you spoke, so any process running as you could read the
@@ -47,13 +47,11 @@
   an optional `sha256` field makes Voice download and verify the DMG itself (RELEASING.md).
 - The duplicate-instance check quits only for a process whose signature satisfies Voice's
   own designated requirement, not anything claiming the bundle ID.
-- Release workflow: pinned `macos-15` image, create-dmg pinned by version and SHA-256, no
+- Release workflow: pinned `macos-26` image, create-dmg pinned by version and SHA-256, no
   Homebrew installs, signing keychain created only around the two codesign steps and deleted
   right after each, notary credentials passed per step instead of stored.
-- Privacy policy (website `privacy.html`) rewritten to match: saved transcripts, clipboard,
-  password fields, network use, Stripe tips.
 
-#### Recording quality
+### Recording quality
 
 - Voice activity detection (bundled Silero v6.2.0) trims silence and splits long recordings at pauses
   into pieces of at most 28 s. Whisper on recordings over 30 s: 28.7% -> 3.2% word errors.
