@@ -625,6 +625,12 @@ func trustedUpdateDownloadURL(_ value: String) -> URL? {
 
 /// The appcast's optional "sha256": 64 hex digits, lowercased. Present but malformed is an
 /// error (nil); absent is "" (the download is handed to the browser as before).
+/// The appcast's "version": 1 to 4 dot-separated numbers and nothing else. It is used in the
+/// Downloads filename and in alert text, so a "/" or ".." in it must never get that far.
+func appcastVersionIsValid(_ version: String) -> Bool {
+    version.range(of: #"^[0-9]+(\.[0-9]+){0,3}\z"#, options: .regularExpression) != nil
+}
+
 func appcastSHA256(_ json: [String: Any]) -> String? {
     guard let value = json["sha256"] else { return "" }
     guard let hex = value as? String, hex.count == 64,
@@ -2739,6 +2745,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
                       let data = data, data.count <= 1_048_576, error == nil,
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let latestVersion = json["version"] as? String,
+                      appcastVersionIsValid(latestVersion),
                       let downloadURLString = json["url"] as? String,
                       let downloadURL = trustedUpdateDownloadURL(downloadURLString),
                       let expectedSHA256 = appcastSHA256(json) else {
@@ -3008,6 +3015,16 @@ enum SecuritySelfTest {
         }
         check("update URL allowlist (\(urlCases.count) cases)", urlCases.allSatisfy { (trustedUpdateDownloadURL($0.0) != nil) == $0.1 })
         let goodHash = String(repeating: "A", count: 64)
+        let versionCases: [(String, Bool)] = [
+            ("4.0.4", true), ("4", true), ("10.15", true), ("4.0.4.1", true),
+            ("4.0.4.1.2", false), ("", false), ("4.0.4\n", false), ("4.0.4 ", false), ("v4.0.4", false),
+            ("4..4", false), ("4.0.", false), ("../../evil", false), ("4.0/../x", false), ("4.0.4-beta", false),
+        ]
+        for (value, expected) in versionCases where appcastVersionIsValid(value) != expected {
+            check("appcast version \(value.debugDescription)", false)
+        }
+        check("appcast version format (\(versionCases.count) cases)",
+              versionCases.allSatisfy { appcastVersionIsValid($0.0) == $0.1 })
         check("appcast sha256 absent is allowed", appcastSHA256([:]) == "")
         check("appcast sha256 valid is lowercased", appcastSHA256(["sha256": goodHash]) == goodHash.lowercased())
         check("appcast sha256 malformed is rejected",
