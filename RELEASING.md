@@ -120,8 +120,8 @@ save, Accessibility injection, Spanish under Rosetta, 7.2 MB single-arch / 12 MB
 
 ## Release job layout
 
-`.github/workflows/release.yml` runs on the pinned `macos-15` image (change the label on
-purpose, not by drift). It installs nothing from Homebrew: cmake comes with the image, and
+`.github/workflows/release.yml` runs on the pinned `macos-26` image (change the label on
+purpose, not by drift; `macos-15`'s Xcode 16.4 can't build Voice.swift). It installs nothing from Homebrew: cmake comes with the image, and
 create-dmg is fetched by tag (`CREATE_DMG_VERSION`) and checked against
 `CREATE_DMG_SHA256` before use. `create-dmg.sh` runs one step at a time (`VOICE_DMG_STEP`):
 build, then import the certificate into a temporary keychain, sign the app, delete the

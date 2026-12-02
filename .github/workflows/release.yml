@@ -12,8 +12,9 @@ permissions:
 jobs:
   release:
     # Pinned image label instead of macos-latest, so the toolchain only changes when this
-    # line does. (GitHub still rolls patch updates within a label.)
-    runs-on: macos-15
+    # line does. (GitHub still rolls patch updates within a label.) macos-26 is the image
+    # v4.0.2 shipped from; macos-15's Xcode 16.4 (Swift 6.1) can't type-check Voice.swift.
+    runs-on: macos-26
     outputs:
       version: ${{ steps.version.outputs.version }}
       dmg_name: ${{ steps.dmg.outputs.name }}
