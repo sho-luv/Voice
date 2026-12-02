@@ -15,6 +15,8 @@
 - Overlay fonts are cached, which fixes a crash mid-recording on macOS 26 (NSInvalidArgumentException
   while measuring overlay text).
 - The 4.0.2 "recording write failed" path is gone: the recording no longer goes through a file.
+- If the microphone can't be restarted after it changes mid-recording (a Bluetooth headset connecting
+  or dropping), what was already recorded is transcribed instead of discarded.
 
 #### Security and privacy (audit of 2026-11-22)
 

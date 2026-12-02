@@ -1701,6 +1701,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     let overlayWindow = OverlayWindow()
 
     var popoTimer: Timer?
+    /// Bumped whenever a capture begins, ends or is aborted (main thread only). Every late
+    /// callback that belongs to a capture (start completion, silent-mic fallback, device-change
+    /// restart, hands-free timeout) checks it, so nothing can act on a capture that is over.
+    /// A device-change restart or the silent-mic switch is the same capture and keeps it.
+    private var captureGeneration = 0
+    /// Coalesces default-input notifications: only the latest one restarts the capture.
+    private var deviceChangeToken = 0
 
     var dismissTimer: Timer?
     var lastTranscription: String?
@@ -2001,8 +2008,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
                 NSLog("Voice: restarting engine during active capture due to device change")
                 self.audioCapture?.stop(completion: nil)
                 self.audioCapture = nil
+                // A start still in flight would come up on the old device and then be replaced
+                // by the restart: drop it too (its completion sees it is no longer wanted).
+                self.pendingCapture?.stop(completion: nil)
+                self.pendingCapture = nil
+                let generation = self.captureGeneration
+                self.deviceChangeToken += 1
+                let token = self.deviceChangeToken
                 // Small delay for the new device to settle
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    // Only the latest notification restarts, and only the capture it was raised for.
+                    guard token == self.deviceChangeToken, generation == self.captureGeneration else { return }
                     switch self.appState {
                     case .recording, .popo:
                         self.restartRecordingEngine()
@@ -2231,6 +2247,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         // Load models while the user talks, so they're warm at release.
         SpeechEngine.shared.prepare(speech: Settings.shared.speechModel, cleanup: Settings.shared.aiEnabled)
 
+        captureGeneration += 1
+        let generation = captureGeneration
         appState = popo ? .popo : .recording
         inputMonitor.setRecording(true)
         if popo { inputMonitor.setPopo(true) }
@@ -2247,15 +2265,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         showOverlay(state: popo ? .popo : .recording)
         if Settings.shared.soundsEnabled { playSound(popo ? "Morse" : "Tink") }
 
+        popoTimer?.invalidate()
+        popoTimer = nil
         if popo {
             popoTimer = Timer.scheduledTimer(withTimeInterval: Settings.shared.popoTimeoutSeconds, repeats: false) { [weak self] _ in
-                self?.stopPopo()
-                self?.showNotification(title: "Voice", body: "Hands-free mode auto-stopped after \(Settings.shared.popoTimeout) minutes.")
+                // Only the session that set this timer, and only if it is still hands-free.
+                guard let self, generation == self.captureGeneration, case .popo = self.appState else { return }
+                self.stopPopo()
+                self.showNotification(title: "Voice", body: "Hands-free mode auto-stopped after \(Settings.shared.popoTimeout) minutes.")
             }
         }
     }
 
     private func abortCapture(_ message: String) {
+        captureGeneration += 1
+        popoTimer?.invalidate()
+        popoTimer = nil
         pendingCapture = nil
         audioCapture?.stop(completion: nil)
         audioCapture = nil
@@ -2270,6 +2295,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     }
 
     private func endCapture(transcribe: Bool, sound: String) {
+        // The capture is over from here on, not only once the tail and the stop are done:
+        // a second stop, the silent-mic fallback or a device-change restart during the tail
+        // must not see a capture in progress (each checks appState and/or the generation).
+        captureGeneration += 1
+        appState = .processing
+        updateIcon()
         popoTimer?.invalidate()
         popoTimer = nil
         inputMonitor.setRecording(false)
@@ -2277,16 +2308,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
         let capture = audioCapture
         audioCapture = nil
-        pendingCapture = nil
+        pendingCapture = nil   // its completion finds itself unwanted and stops it
 
-        // The recording is taken only after the queue has delivered its last buffer (or the
+        // This capture's buffer, held here: the queue keeps appending to it during the tail.
+        let taken = recording
+        recording = nil
+        let secure = secureInputAtStart
+
+        // The buffer is read only after the queue has delivered its last buffer (or the
         // stop watchdog gave up), so a buffer in flight can't land after it is read.
         let finish: () -> Void = { [self] in
-            let taken = recording
-            recording = nil
-            let secure = secureInputAtStart
             if Settings.shared.soundsEnabled { playSound(sound) }
 
+            // Nothing else can start while appState is .processing, so the state is still ours.
             guard transcribe, let taken else {
                 taken?.wipe()
                 appState = .idle
@@ -2295,8 +2329,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
                 return
             }
 
-            appState = .processing
-            updateIcon()
             showOverlay(state: .transcribing)
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 self?.transcribeAndProcess(taken, secureInputAtStart: secure)
@@ -2322,35 +2354,47 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     private static let releaseTail: TimeInterval = 0.25
 
     // Re-create the capture mid-session after a device change (Bluetooth reconnect).
-    // Keeps appending to the same WAV file.
+    // Keeps appending to the same in-memory recording.
     func restartRecordingEngine() {
         isRestartingEngine = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self.isRestartingEngine = false }
-        startCaptureEngine()
+        startCaptureEngine(isRestart: true)
     }
 
     // Starts microphone capture on the selected mic (system default if none, or if it has
     // disappeared), appending 16 kHz mono Int16 to the in-memory recording. Everything that touches
     // CoreAudio runs off the main thread with a watchdog: a failure or a timeout aborts the
     // capture with a notification instead of freezing the hotkey. See AudioCapture.swift.
-    private func startCaptureEngine(deviceUID: String? = nil) {
+    /// `isRestart`: a new capture mid-recording (device change or silent-mic switch), appending
+    /// to the same recording.
+    private func startCaptureEngine(deviceUID: String? = nil, isRestart: Bool = false) {
         let mic = deviceUID ?? Settings.shared.micDeviceUID
         let capture = AudioCapture(deviceUID: mic)
         pendingCapture = capture
         let target = recording
+        let generation = captureGeneration
         capture.start(onBuffer: { [weak self] samples, frameCount in
-            self?.handleCapturedAudio(samples, frameCount: frameCount, into: target)
+            self?.handleCapturedAudio(samples, frameCount: frameCount, into: target, generation: generation)
         }, completion: { [weak self] error in
             guard let self = self else { return }
             var stillWanted = false
-            switch self.appState {
-            case .recording, .popo: stillWanted = (self.pendingCapture === capture)
-            default: break
+            if generation == self.captureGeneration {
+                switch self.appState {
+                case .recording, .popo: stillWanted = (self.pendingCapture === capture)
+                default: break
+                }
             }
             if let error = error {
                 NSLog("Voice: capture start failed: %@", error)
-                if stillWanted {
-                    self.pendingCapture = nil
+                guard stillWanted else { return }
+                self.pendingCapture = nil
+                // Mid-recording, a mic that won't come back must not cost what was already
+                // said: finish and transcribe that. Only a capture that never got going aborts.
+                if isRestart || (self.recording?.count ?? 0) > 0 {
+                    let wasPopo: Bool = { if case .popo = self.appState { return true }; return false }()
+                    self.showNotification(title: "Voice", body: "\(error). Transcribing what was recorded.")
+                    self.endCapture(transcribe: true, sound: wasPopo ? "Submarine" : "Pop")
+                } else {
                     self.abortCapture(error)
                 }
                 return
@@ -2361,13 +2405,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
                 return
             }
             self.pendingCapture = nil
+            // Never drop a running capture without stopping it: its queue would keep the mic
+            // in use (and keep appending here) until quit.
+            if let previous = self.audioCapture, previous !== capture {
+                NSLog("Voice: stopping the capture this one replaces")
+                previous.stop(completion: nil)
+            }
             self.audioCapture = capture
             NSLog("Voice: capture started on %@", mic.isEmpty ? "system default mic" : mic)
         })
     }
 
     // Runs on the capture queue. Appends to the recording it was started for; UI hops to main.
-    private func handleCapturedAudio(_ samples: UnsafePointer<Int16>, frameCount: Int, into target: RecordingBuffer?) {
+    private func handleCapturedAudio(_ samples: UnsafePointer<Int16>, frameCount: Int, into target: RecordingBuffer?,
+                                     generation: Int) {
         target?.append(samples, count: frameCount)
 
         // RMS level for the waveform overlay
@@ -2378,6 +2429,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         }
         let rms = sqrt(sum / Float(max(frameCount, 1)))
         DispatchQueue.main.async {
+            // Buffers from a capture that has ended (the release tail included) only feed the recording.
+            guard generation == self.captureGeneration else { return }
             self.currentAudioLevel = rms
             // Zero-signal detection (a Bluetooth mic that never woke up, or a muted input)
             guard rms < 0.0001 else {
@@ -2397,26 +2450,45 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             // Move to the Mac's own microphone once instead of recording silence.
             if !self.silentMicFallbackTried {
                 self.silentMicFallbackTried = true
-                if let fallback = self.silentMicFallback() {
-                    NSLog("Voice: mic is silent, switching to %@", fallback.name)
-                    self.zeroBufferCount = 0
-                    self.audioCapture?.stop(completion: nil)
-                    self.audioCapture = nil
-                    self.startCaptureEngine(deviceUID: fallback.uid)
-                    self.showCaptureNotice("Mic was silent \u{2014} now using \(fallback.name)", seconds: 2.5)
-                    return
+                // The device lookup is CoreAudio HAL work, and this runs exactly when a mic is
+                // misbehaving: do it off the main thread, then act only if this capture is still on.
+                let chosen = Settings.shared.micDeviceUID
+                self.zeroBufferCount = 0   // no "No audio" warning while the lookup runs
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let fallback = AppDelegate.silentMicFallback(chosen: chosen)
+                    DispatchQueue.main.async {
+                        guard generation == self.captureGeneration else { return }
+                        switch self.appState {
+                        case .recording, .popo: break
+                        default: return
+                        }
+                        guard let fallback else {
+                            self.showNoAudioWarning()
+                            return
+                        }
+                        NSLog("Voice: mic is silent, switching to %@", fallback.name)
+                        self.zeroBufferCount = 0
+                        self.audioCapture?.stop(completion: nil)
+                        self.audioCapture = nil
+                        self.startCaptureEngine(deviceUID: fallback.uid, isRestart: true)
+                        self.showCaptureNotice("Mic was silent \u{2014} now using \(fallback.name)", seconds: 2.5)
+                    }
                 }
+                return
             }
-            guard !self.zeroSignalWarningShown else { return }
-            self.zeroSignalWarningShown = true
-            self.showCaptureNotice("No audio detected \u{2014} check your microphone", seconds: 3.0)
+            self.showNoAudioWarning()
         }
     }
 
-    /// The built-in microphone, unless that is the one already in use.
-    private func silentMicFallback() -> AudioDevice? {
+    private func showNoAudioWarning() {
+        guard !zeroSignalWarningShown else { return }
+        zeroSignalWarningShown = true
+        showCaptureNotice("No audio detected \u{2014} check your microphone", seconds: 3.0)
+    }
+
+    /// The built-in microphone, unless that is the one already in use. CoreAudio calls: not on main.
+    private static func silentMicFallback(chosen: String) -> AudioDevice? {
         guard let builtIn = builtInMicrophone() else { return nil }
-        let chosen = Settings.shared.micDeviceUID
         let chosenIsPresent = !chosen.isEmpty && listInputDevices().contains { $0.uid == chosen }
         let inUse = chosenIsPresent ? chosen : (defaultInputDeviceUID() ?? "")
         return builtIn.uid == inUse ? nil : builtIn

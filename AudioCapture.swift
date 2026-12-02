@@ -43,6 +43,22 @@ final class AudioCapture {
         self.deviceUID = deviceUID
     }
 
+    /// Backstop: a capture released while its queue is still started would keep the mic in
+    /// use until quit (the callback only holds it weakly). Nothing else can touch `queue` now:
+    /// every controlQueue block holds a strong reference, so none is pending. The stop runs off
+    /// the releasing thread; the callback queue is kept alive until the queue is disposed.
+    deinit {
+        guard let q = queue else { return }
+        NSLog("Voice: capture released while its queue was live; stopping it")
+        running.set(false)
+        let callbacks = callbackQueue
+        DispatchQueue.global(qos: .utility).async {
+            AudioQueueStop(q, true)
+            AudioQueueDispose(q, true)
+            withExtendedLifetime(callbacks) {}
+        }
+    }
+
     /// Creates and starts the queue off the caller's thread. `completion` runs on the main
     /// queue exactly once: nil on success, otherwise a user-facing message. `onBuffer` runs
     /// on the capture's own serial queue for as long as the capture is running.
