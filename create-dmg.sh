@@ -17,8 +17,22 @@
 #     --apple-id YOUR_APPLE_ID \
 #     --team-id MWW7M2563A \
 #     --password APP_SPECIFIC_PASSWORD
+#
+# Steps: with no VOICE_DMG_STEP everything runs in order, as before. The release
+# workflow runs one step at a time so the signing keychain exists only around the two
+# codesign steps, and no third-party tool (create-dmg) runs while it does:
+#   VOICE_DMG_STEP=build      build the universal app (no signing)
+#   VOICE_DMG_STEP=sign-app   sign the app (Developer ID if present)
+#   VOICE_DMG_STEP=package    create the DMG from the signed app (runs create-dmg)
+#   VOICE_DMG_STEP=sign-dmg   sign the DMG
+#   VOICE_DMG_STEP=notarize   notarize, staple, validate, Gatekeeper check
+# For notarize, VOICE_NOTARY_APPLE_ID / VOICE_NOTARY_TEAM_ID / VOICE_NOTARY_APP_SPECIFIC_PASSWORD
+# are used directly when set (CI), so nothing is stored in a keychain; otherwise the
+# keychain profile VOICE_NOTARY_PROFILE (default voice-notarize) is used.
 
 set -euo pipefail
+STEP="${VOICE_DMG_STEP:-all}"
+step() { [[ "${STEP}" == "all" || "${STEP}" == "$1" ]]; }
 
 APP_NAME="Voice"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -34,8 +48,12 @@ NOTARY_PROFILE="${VOICE_NOTARY_PROFILE:-voice-notarize}"
 echo "=== Building ${APP_NAME} ${VERSION} DMG ==="
 
 # --- Determine signing identity ---
+# Only the signing steps need the keychain; build, package and notarize-only runs skip
+# the lookup (in CI the keychain doesn't exist during those steps).
 USE_DEVELOPER_ID=false
-if security find-identity -v -p codesigning 2>/dev/null | grep -Fq "${CERT}"; then
+if [[ "${STEP}" != "all" && "${STEP}" != "sign-app" && "${STEP}" != "sign-dmg" ]]; then
+    :
+elif security find-identity -v -p codesigning 2>/dev/null | grep -Fq "${CERT}"; then
     USE_DEVELOPER_ID=true
     echo "Using Developer ID certificate: ${CERT}"
 elif [[ -n "${VOICE_CODESIGN_IDENTITY:-}" ]]; then
@@ -51,9 +69,12 @@ else
 fi
 
 # --- Build (universal arm64 + x86_64; no helper binaries or dylibs) ---
-VOICE_UNIVERSAL=1 "${SCRIPT_DIR}/build-app.sh"
+if step build; then
+    VOICE_UNIVERSAL=1 "${SCRIPT_DIR}/build-app.sh"
+fi
 
 # --- Sign ---
+if step sign-app; then
 echo "Signing..."
 if [[ "$CERT" == "-" ]]; then
     codesign --force --sign - --options runtime --entitlements "${SCRIPT_DIR}/Voice.entitlements" "${SCRIPT_DIR}/build.noindex/Voice.app"
@@ -66,8 +87,10 @@ else
     codesign --verify --deep --strict --verbose=2 "${SCRIPT_DIR}/build.noindex/Voice.app"
     echo "  Signed with: ${CERT}"
 fi
+fi
 
 # --- Create DMG (polished install UX via `create-dmg`) ---
+if step package; then
 # Requires: brew install create-dmg
 echo "Creating DMG..."
 hdiutil detach "/Volumes/Voice ${VERSION}" 2>/dev/null || true
@@ -93,17 +116,30 @@ create-dmg \
     "${SCRIPT_DIR}/${DMG_NAME}" \
     "${SCRIPT_DIR}/build.noindex/Voice.app"
 
+fi
+
 # --- Sign the DMG ---
-if [[ "$CERT" != "-" ]]; then
+if step sign-dmg && [[ "$CERT" != "-" ]]; then
     echo "Signing DMG..."
     codesign --force --sign "${CERT}" --timestamp "${SCRIPT_DIR}/${DMG_NAME}"
 fi
 
 # --- Notarization ---
-if [[ "$USE_DEVELOPER_ID" == "true" ]]; then
-    if xcrun notarytool history --keychain-profile "${NOTARY_PROFILE}" &>/dev/null; then
+# A notarize-only run happens after CI has deleted the signing keychain, so it can't
+# look for the certificate; VOICE_NOTARIZE=1 says a Developer ID release is expected.
+if step notarize && [[ "${STEP}" == "notarize" ]] && [[ "${VOICE_NOTARIZE:-0}" == "1" ]]; then
+    USE_DEVELOPER_ID=true
+fi
+if step notarize && [[ "$USE_DEVELOPER_ID" == "true" ]]; then
+    NOTARY_AUTH=()
+    if [[ -n "${VOICE_NOTARY_APPLE_ID:-}" && -n "${VOICE_NOTARY_TEAM_ID:-}" && -n "${VOICE_NOTARY_APP_SPECIFIC_PASSWORD:-}" ]]; then
+        NOTARY_AUTH=(--apple-id "${VOICE_NOTARY_APPLE_ID}" --team-id "${VOICE_NOTARY_TEAM_ID}" --password "${VOICE_NOTARY_APP_SPECIFIC_PASSWORD}")
+    elif xcrun notarytool history --keychain-profile "${NOTARY_PROFILE}" &>/dev/null; then
+        NOTARY_AUTH=(--keychain-profile "${NOTARY_PROFILE}")
+    fi
+    if [[ "${#NOTARY_AUTH[@]}" -gt 0 ]]; then
         echo "Notarizing DMG (this may take a few minutes)..."
-        xcrun notarytool submit "${SCRIPT_DIR}/${DMG_NAME}" --keychain-profile "${NOTARY_PROFILE}" --wait
+        xcrun notarytool submit "${SCRIPT_DIR}/${DMG_NAME}" "${NOTARY_AUTH[@]}" --wait
         echo "Stapling notarization ticket..."
         xcrun stapler staple "${SCRIPT_DIR}/${DMG_NAME}"
         echo "Notarization complete."
@@ -123,7 +159,9 @@ if [[ "$USE_DEVELOPER_ID" == "true" ]]; then
     spctl --assess --type open --context context:primary-signature -vvvv "${SCRIPT_DIR}/${DMG_NAME}"
 fi
 
-echo ""
-echo "=== Created ${DMG_NAME} ==="
-echo "  Size: $(du -h "${SCRIPT_DIR}/${DMG_NAME}" | cut -f1)"
-echo ""
+if [[ -f "${SCRIPT_DIR}/${DMG_NAME}" ]]; then
+    echo ""
+    echo "=== ${STEP}: ${DMG_NAME} ==="
+    echo "  Size: $(du -h "${SCRIPT_DIR}/${DMG_NAME}" | cut -f1)"
+    echo ""
+fi

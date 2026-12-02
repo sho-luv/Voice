@@ -91,12 +91,45 @@ save, Accessibility injection, Spanish under Rosetta, 7.2 MB single-arch / 12 MB
    spctl --assess --type open --context context:primary-signature -v Voice-3.3.dmg
    ```
    Then install it and dictate once.
-5. Update the update feed. "Check for Updates" reads `https://faradaysoft.com/appcast.json`
-   (`{"version": "4.0", "url": "<DMG download URL>", "minimumSystemVersion": "14.0", "notes": "..."}`),
-   which lives in the `sho-luv/faradaysoft.com` repo along with the website's download links.
-   Keep `minimumSystemVersion` equal to `LSMinimumSystemVersion`: from 4.0 on, a Mac below it is
-   told the update needs a newer macOS instead of being offered a DMG it can't open (3.4 and
-   earlier ignore the field).
+5. Update the update feed. "Check for Updates" reads `https://faradaysoft.com/appcast.json`,
+   which lives in the `sho-luv/faradaysoft.com` repo along with the website's download links:
+
+   ```json
+   {
+     "version": "4.0.4",
+     "url": "https://github.com/sho-luv/Voice/releases/download/v4.0.4/Voice-4.0.4.dmg",
+     "sha256": "<64 hex digits: shasum -a 256 Voice-4.0.4.dmg>",
+     "minimumSystemVersion": "14.0",
+     "notes": "..."
+   }
+   ```
+
+   - `url` must start with `https://github.com/sho-luv/Voice/releases/download/` (no query,
+     fragment, port or dot segments). From this release on the app refuses any other
+     download URL and reports "Update Check Failed". Older versions accept any github.com URL.
+   - `sha256` is optional but should always be set: the release job prints it in the run
+     summary, or run `shasum -a 256` on the downloaded DMG. When it is present, "Download"
+     fetches the DMG inside Voice, checks it against this value, saves it to ~/Downloads
+     (never overwriting a file) and opens it; a mismatch is discarded with an alert. When it
+     is absent, the URL is opened in the browser as before. A malformed value (not 64 hex
+     digits) makes the update check fail, so a typo can't silently skip verification.
+     Older versions ignore the field.
+   - Keep `minimumSystemVersion` equal to `LSMinimumSystemVersion`: from 4.0 on, a Mac below it
+     is told the update needs a newer macOS instead of being offered a DMG it can't open (3.4
+     and earlier ignore the field).
+
+## Release job layout
+
+`.github/workflows/release.yml` runs on the pinned `macos-15` image (change the label on
+purpose, not by drift). It installs nothing from Homebrew: cmake comes with the image, and
+create-dmg is fetched by tag (`CREATE_DMG_VERSION`) and checked against
+`CREATE_DMG_SHA256` before use. `create-dmg.sh` runs one step at a time (`VOICE_DMG_STEP`):
+build, then import the certificate into a temporary keychain, sign the app, delete the
+keychain; package the DMG with create-dmg (no keychain present); import again, sign the DMG,
+delete again; notarize with the notary secrets passed straight to `notarytool` (nothing is
+stored in a keychain profile). The delete steps run even when signing fails. Locally,
+`./create-dmg.sh` with no `VOICE_DMG_STEP` still does everything in one go with the
+`voice-notarize` keychain profile.
 
 ## Troubleshooting
 

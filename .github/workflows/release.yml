@@ -11,15 +11,23 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-latest
+    # Pinned image label instead of macos-latest, so the toolchain only changes when this
+    # line does. (GitHub still rolls patch updates within a label.)
+    runs-on: macos-15
     outputs:
       version: ${{ steps.version.outputs.version }}
       dmg_name: ${{ steps.dmg.outputs.name }}
     env:
-      VOICE_NOTARY_PROFILE: voice-notarize
+      # create-dmg is the only third-party tool the release runs. It is fetched by tag and
+      # checked against this SHA-256 (the same tarball and hash as Homebrew's create-dmg
+      # 1.3.0 formula), and it runs only while no signing keychain exists.
+      CREATE_DMG_VERSION: "1.3.0"
+      CREATE_DMG_SHA256: "c50d2bc97c3d6292642bac55f530d247eaf4bf65ee605f26b4caf339383e381c"
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Resolve version
         id: version
@@ -67,54 +75,88 @@ jobs:
             exit 1
           fi
 
-      - name: Install release dependencies
-        run: brew install cmake create-dmg
+      - name: Install pinned create-dmg
+        run: |
+          TARBALL="${RUNNER_TEMP}/create-dmg.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            -o "${TARBALL}" "https://github.com/create-dmg/create-dmg/archive/refs/tags/v${CREATE_DMG_VERSION}.tar.gz"
+          echo "${CREATE_DMG_SHA256}  ${TARBALL}" | shasum -a 256 -c -
+          mkdir -p "${RUNNER_TEMP}/create-dmg"
+          tar -xzf "${TARBALL}" -C "${RUNNER_TEMP}/create-dmg" --strip-components 1
+          echo "${RUNNER_TEMP}/create-dmg" >> "$GITHUB_PATH"
 
-      - name: Import signing certificate
+      # cmake comes with the pinned runner image; nothing is installed from Homebrew.
+      - name: Check build tools
+        run: |
+          cmake --version
+          create-dmg --version
+          xcodebuild -version
+
+      - name: Build app
+        env:
+          VOICE_DMG_STEP: build
+        run: ./create-dmg.sh
+
+      # --- Developer ID signing: the keychain exists only for the next three steps. ---
+      - name: Import signing certificate (app)
         id: keychain
         if: github.ref_type == 'tag'
         env:
           VOICE_BUILD_CERTIFICATE_P12_BASE64: ${{ secrets.VOICE_BUILD_CERTIFICATE_P12_BASE64 }}
           VOICE_BUILD_CERTIFICATE_PASSWORD: ${{ secrets.VOICE_BUILD_CERTIFICATE_PASSWORD }}
-        run: |
-          KEYCHAIN_PATH="${RUNNER_TEMP}/voice-build.keychain-db"
-          KEYCHAIN_PASSWORD="$(openssl rand -hex 16)"
-          CERT_PATH="${RUNNER_TEMP}/voice-cert.p12"
-          CERT_B64_PATH="${RUNNER_TEMP}/voice-cert.p12.b64"
+        run: ./.github/scripts/import-signing-keychain.sh
 
-          printf '%s' "${VOICE_BUILD_CERTIFICATE_P12_BASE64}" > "${CERT_B64_PATH}"
-          base64 -D -i "${CERT_B64_PATH}" -o "${CERT_PATH}"
-
-          security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
-          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
-          security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
-          security import "${CERT_PATH}" -k "${KEYCHAIN_PATH}" -P "${VOICE_BUILD_CERTIFICATE_PASSWORD}" -T /usr/bin/codesign -T /usr/bin/security
-          security set-key-partition-list -S apple-tool:,apple: -s -k "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
-          security list-keychain -d user -s "${KEYCHAIN_PATH}" $(security list-keychains -d user | tr -d '"')
-          security default-keychain -s "${KEYCHAIN_PATH}"
-
-          echo "path=${KEYCHAIN_PATH}" >> "$GITHUB_OUTPUT"
-
-      - name: Configure notarization profile
+      - name: Sign app
         if: github.ref_type == 'tag'
         env:
-          VOICE_NOTARY_APPLE_ID: ${{ secrets.VOICE_NOTARY_APPLE_ID }}
-          VOICE_NOTARY_TEAM_ID: ${{ secrets.VOICE_NOTARY_TEAM_ID }}
-          VOICE_NOTARY_APP_SPECIFIC_PASSWORD: ${{ secrets.VOICE_NOTARY_APP_SPECIFIC_PASSWORD }}
-        run: |
-          xcrun notarytool store-credentials "${VOICE_NOTARY_PROFILE}" \
-            --apple-id "${VOICE_NOTARY_APPLE_ID}" \
-            --team-id "${VOICE_NOTARY_TEAM_ID}" \
-            --password "${VOICE_NOTARY_APP_SPECIFIC_PASSWORD}"
-
-      - name: Build signed DMG
-        if: github.ref_type == 'tag'
-        env:
+          VOICE_DMG_STEP: sign-app
           VOICE_CODESIGN_IDENTITY: ${{ secrets.VOICE_CODESIGN_IDENTITY }}
         run: ./create-dmg.sh
 
-      - name: Build unsigned DMG for manual verification
+      - name: Delete signing keychain (after app signing)
+        if: always() && steps.keychain.outputs.path != ''
+        run: ./.github/scripts/delete-signing-keychain.sh "${{ steps.keychain.outputs.path }}"
+
+      - name: Sign app ad hoc (dry run)
         if: github.ref_type != 'tag'
+        env:
+          VOICE_DMG_STEP: sign-app
+        run: ./create-dmg.sh
+
+      # create-dmg runs here, with no signing keychain on the machine.
+      - name: Package DMG
+        env:
+          VOICE_DMG_STEP: package
+        run: ./create-dmg.sh
+
+      - name: Import signing certificate (DMG)
+        id: keychain_dmg
+        if: github.ref_type == 'tag'
+        env:
+          VOICE_BUILD_CERTIFICATE_P12_BASE64: ${{ secrets.VOICE_BUILD_CERTIFICATE_P12_BASE64 }}
+          VOICE_BUILD_CERTIFICATE_PASSWORD: ${{ secrets.VOICE_BUILD_CERTIFICATE_PASSWORD }}
+        run: ./.github/scripts/import-signing-keychain.sh
+
+      - name: Sign DMG
+        if: github.ref_type == 'tag'
+        env:
+          VOICE_DMG_STEP: sign-dmg
+          VOICE_CODESIGN_IDENTITY: ${{ secrets.VOICE_CODESIGN_IDENTITY }}
+        run: ./create-dmg.sh
+
+      - name: Delete signing keychain (after last codesign)
+        if: always() && steps.keychain_dmg.outputs.path != ''
+        run: ./.github/scripts/delete-signing-keychain.sh "${{ steps.keychain_dmg.outputs.path }}"
+
+      # Notary credentials are passed to notarytool for this step only; nothing is stored.
+      - name: Notarize, staple and verify
+        if: github.ref_type == 'tag'
+        env:
+          VOICE_DMG_STEP: notarize
+          VOICE_NOTARIZE: "1"
+          VOICE_NOTARY_APPLE_ID: ${{ secrets.VOICE_NOTARY_APPLE_ID }}
+          VOICE_NOTARY_TEAM_ID: ${{ secrets.VOICE_NOTARY_TEAM_ID }}
+          VOICE_NOTARY_APP_SPECIFIC_PASSWORD: ${{ secrets.VOICE_NOTARY_APP_SPECIFIC_PASSWORD }}
         run: ./create-dmg.sh
 
       - name: Resolve DMG path
@@ -127,19 +169,14 @@ jobs:
           fi
           echo "name=${DMG_PATH}" >> "$GITHUB_OUTPUT"
           echo "path=${DMG_PATH}" >> "$GITHUB_OUTPUT"
+          # For the appcast's "sha256" field (see RELEASING.md).
+          echo "SHA-256: $(shasum -a 256 "${DMG_PATH}" | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload release artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Voice-${{ steps.version.outputs.version }}-dmg
           path: ${{ steps.dmg.outputs.path }}
-
-      - name: Cleanup keychain
-        if: always()
-        run: |
-          if [[ -n "${{ steps.keychain.outputs.path }}" ]] && [[ -f "${{ steps.keychain.outputs.path }}" ]]; then
-            security delete-keychain "${{ steps.keychain.outputs.path }}"
-          fi
 
   publish:
     if: github.ref_type == 'tag'
