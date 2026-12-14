@@ -22,6 +22,7 @@ Version 4 is the "(Not Boring)" rework of `~/home/projects/mine/voice` (3.4): th
 |------|------|
 | `Voice.swift` | App core: settings, hotkey event tap, audio capture, overlay (with the 3D mic), text injection, menu bar, URL handler, preview mode, `@main` entry |
 | `AudioCapture.swift` | Microphone capture on AudioQueue (16 kHz mono Int16), every CoreAudio call off the main thread with start/stop watchdogs |
+| `Notetaker.swift` | Passive meeting mode (menu bar toggle): streams audio to a per-session WAV on disk and transcribes incrementally (~30 s windows cut at a nearby silence), appending to the session transcript. Never injects; own `AudioCapture`, independent of the dictation state machine. `WavFileWriter`, `NotetakerTranscriptWriter`, `NotetakerSession`, `NotetakerSelfTest` |
 | `AudioPrep.swift` | `AudioPrep` (speech detection results → trimmed, level-set pieces of at most 28 s) and `Bench` (`Voice --bench`) |
 | `ModelDownload.swift` | SHA-256-verified model downloads, publishing progress to `DownloadView` |
 | `Design/` | The design system ported from iOS: `Theme` + components, `Feedback` (synth sounds, trackpad haptics), `HeroModel` (`MicStyle`: stage, vintage, ribbon, podcast, built from primitives), `HeroSceneView` (`MicController`, `MicSceneView`) |

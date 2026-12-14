@@ -44,6 +44,7 @@ SWIFT_SOURCES=(
     "${SCRIPT_DIR}/SpeechEngine.swift"
     "${SCRIPT_DIR}/AudioCapture.swift"
     "${SCRIPT_DIR}/AudioPrep.swift"
+    "${SCRIPT_DIR}/Notetaker.swift"
     "${SCRIPT_DIR}/ModelDownload.swift"
     "${SCRIPT_DIR}"/Design/*.swift
     "${SCRIPT_DIR}"/Views/*.swift

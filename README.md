@@ -57,6 +57,12 @@ A floating pill at the top of the screen shows what's happening. Your mic stands
 
 The menu bar icon (a waveform) also reflects the current state. Click it for options including **Paste Last** to re-insert the most recent transcription, and to switch microphones.
 
+### Notetaker (meetings)
+
+For long-form capture -- a meeting, a lecture, a call -- the menu bar has **Start Notetaker** / **Stop Notetaker**. Unlike hold-fn dictation, Notetaker is a passive, hands-off mode: it does **not** type or paste anything into the focused app, so you can keep working while it records. The menu bar waveform turns red while it's live.
+
+It streams the audio straight to disk as it records (so an hour-plus session isn't held in RAM and a crash or quit doesn't lose it) and transcribes incrementally, appending to a running transcript file. Each session gets its own folder under `~/Library/Application Support/Voice/Transcripts/Notetaker/` (or wherever you point the transcript directory), named `notetaker_<timestamp>/`, holding both the audio (`.wav`) and the transcript (`.txt`). Sessions follow the same **Keep transcripts** retention as dictation history -- when a session is pruned, its audio and transcript are removed together. Notetaker needs only the microphone (no Accessibility, since nothing is injected). v1 saves the raw transcript; it runs no AI cleanup.
+
 ### Transcription History
 
 When transcript saving is enabled, each finished transcription is written to a local text file. The current app lets you:

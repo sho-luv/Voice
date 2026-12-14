@@ -244,6 +244,7 @@ class Settings {
         set {
             defaults.set(max(0, newValue), forKey: "transcriptRetentionDays")
             pruneTranscripts()
+            pruneNotetakerSessions()
         }
     }
 
@@ -277,6 +278,55 @@ class Settings {
         let days = transcriptRetentionDays
         DispatchQueue.global(qos: .utility).async {
             Settings.pruneTranscripts(in: dir, olderThanDays: days)
+        }
+    }
+
+    // MARK: Notetaker files
+    //
+    // Notetaker sessions live in a "Notetaker" sub-folder of the transcript directory, so
+    // they follow wherever the user points transcripts and never scatter. Each session is
+    // its own folder (audio + transcript share a timestamp stem); see NotetakerSession.
+    // Notetaker always saves — writing the files is the whole point of the mode — so it does
+    // NOT consult `saveTranscripts` (which gates dictation history). Retention reuses
+    // `transcriptRetentionDays`: 0 keeps sessions until deleted by hand, otherwise a whole
+    // session folder (audio AND transcript together, never one without the other) is removed
+    // once it is older than the cut-off.
+
+    var notetakerDirectory: String {
+        (transcriptDirectory as NSString).appendingPathComponent("Notetaker")
+    }
+
+    /// NotetakerSession folder names: notetaker_yyyy-MM-dd_HH-mm-ss. Retention only ever
+    /// deletes folders with this name, so pointing at an existing directory is safe.
+    static func isNotetakerSessionName(_ name: String) -> Bool {
+        name.range(of: #"^notetaker_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$"#, options: .regularExpression) != nil
+    }
+
+    /// Deletes Notetaker session folders (audio + transcript together) older than the
+    /// retention period from `directory`. Returns how many folders were deleted.
+    @discardableResult
+    static func pruneNotetakerSessions(in directory: String, olderThanDays days: Int, now: Date = Date()) -> Int {
+        guard days > 0 else { return 0 }
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: directory) else { return 0 }
+        let cutoff = now.addingTimeInterval(-Double(days) * 86_400)
+        var removed = 0
+        for name in names where isNotetakerSessionName(name) {
+            let path = (directory as NSString).appendingPathComponent(name)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue,
+                  let attrs = try? fm.attributesOfItem(atPath: path),
+                  let modified = attrs[.modificationDate] as? Date, modified < cutoff else { continue }
+            if (try? fm.removeItem(atPath: path)) != nil { removed += 1 }
+        }
+        return removed
+    }
+
+    func pruneNotetakerSessions() {
+        let dir = notetakerDirectory
+        let days = transcriptRetentionDays
+        DispatchQueue.global(qos: .utility).async {
+            Settings.pruneNotetakerSessions(in: dir, olderThanDays: days)
         }
     }
 
@@ -1705,6 +1755,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     let inputMonitor = InputMonitor()
     let textInjector = TextInjector()
     let overlayWindow = OverlayWindow()
+    /// Passive meeting recorder. Independent of the dictation state machine above:
+    /// it owns its own capture, writes audio + transcript to files, and never injects.
+    let notetaker = NotetakerSession()
 
     var popoTimer: Timer?
     /// Bumped whenever a capture begins, ends or is aborted (main thread only). Every late
@@ -1721,6 +1774,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     // Every quit path (menu, relaunch, logout) lands here. Models must be
     // freed before exit or ggml's Metal teardown aborts the process.
     func applicationWillTerminate(_ notification: Notification) {
+        notetaker.finalizeForQuit()
         SpeechEngine.shared.shutdown()
     }
 
@@ -1829,6 +1883,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             self?.stopPopo()
         }
 
+        // Keep the menu bar icon in step with the Notetaker's recording state. The menu
+        // item's title refreshes in menuNeedsUpdate the next time the menu opens.
+        notetaker.onStateChange = { [weak self] in
+            self?.updateIcon()
+        }
+
         // First-launch onboarding
         if !Settings.shared.onboardingComplete {
             AppWindows.shared.showOnboarding(rerun: false)
@@ -1861,6 +1921,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         popoItem.isEnabled = false
         if #available(macOS 14.0, *) { popoItem.image = NSImage(systemSymbolName: "mic.badge.plus", accessibilityDescription: nil) }
         menu.addItem(popoItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        // Notetaker — passive meeting capture. Title/state updated in menuNeedsUpdate.
+        let notetakerItem = NSMenuItem(title: "Start Notetaker", action: #selector(toggleNotetaker), keyEquivalent: "")
+        notetakerItem.target = self
+        if #available(macOS 14.0, *) { notetakerItem.image = NSImage(systemSymbolName: "record.circle", accessibilityDescription: nil) }
+        menu.addItem(notetakerItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -1979,6 +2047,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     private func finishLaunchSetup() {
         inputMonitor.reloadHotkey()
         Settings.shared.pruneTranscripts()
+        Settings.shared.pruneNotetakerSessions()
         // During onboarding, skip everything that touches Accessibility —
         // AXIsProcessTrusted() can trigger the system dialog on macOS Sequoia.
         // The onboarding completion handler will start these.
@@ -2150,8 +2219,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         button.title = ""
         switch appState {
         case .idle:
-            button.contentTintColor = nil
-            button.image = makeMenuBarImage()
+            // Dictation is idle, but a Notetaker meeting may be recording in the
+            // background: show a red waveform so it's obvious capture is live.
+            if notetaker.isRecording {
+                button.image = makeMenuBarImage(tint: .systemRed)
+                button.toolTip = "Notetaker is recording"
+            } else {
+                button.contentTintColor = nil
+                button.image = makeMenuBarImage()
+                button.toolTip = nil
+            }
         case .recording, .popo:
             // The theme's accent, so the menu bar matches the overlay and the mic's lamp.
             button.image = makeMenuBarImage(tint: ThemeStore.shared.current.nsAccent)
@@ -2686,11 +2763,77 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         AppWindows.shared.showHome(route: .about)
     }
 
+    /// Menu bar toggle for Notetaker (passive meeting capture). Start records audio to
+    /// disk and writes a running transcript; it never injects text and does not touch the
+    /// hold-fn dictation path. Stop finalizes the files and tells the user where they are.
+    @objc func toggleNotetaker() {
+        if notetaker.isRecording {
+            notetaker.stop { [weak self] paths in
+                guard let self = self else { return }
+                self.updateIcon()
+                if let paths = paths {
+                    self.showNotification(title: "Notetaker stopped",
+                                          body: "Saved audio and transcript to \(paths.folder)")
+                    NSLog("Voice: notetaker saved %@ and %@", paths.wav, paths.transcript)
+                }
+            }
+            return
+        }
+
+        // Models load while the mic comes up. No cleanup model: v1 keeps the raw transcript.
+        let model = Settings.shared.speechModel
+        SpeechEngine.shared.prepare(speech: model, cleanup: false)
+        if !model.isInstalled {
+            // Record the audio anyway so nothing is lost; the transcript stays empty until
+            // the model is present. Point the user at the download.
+            showNotification(title: "Voice",
+                             body: "Speech model not downloaded — Notetaker will record audio; transcript needs the model (Settings).")
+        }
+
+        // Notetaker has no focused-field context (it is passive), so the Whisper biasing
+        // prompt is vocabulary-only. Parakeet takes no prompt.
+        let emptyContext = AppContext(appName: "", windowTitle: "", fieldRole: "")
+        let prompt = model.asrKind == VE_ASR_WHISPER ? whisperContextPrompt(from: emptyContext) : ""
+        let language = Settings.shared.transcriptionLanguage
+        let vocabulary = Settings.shared.customVocabulary
+
+        notetaker.start(deviceUID: Settings.shared.micDeviceUID,
+                        directory: Settings.shared.notetakerDirectory,
+                        transcribe: { samples in
+            // Runs on the Notetaker's work queue. Reuse the same chunking the dictation
+            // path uses (VAD-trimmed, cut at pauses), then restore the user's vocabulary.
+            let spec = Settings.shared.speechModel
+            guard spec.isInstalled else { return nil }
+            switch SpeechEngine.shared.transcribeRecording(samples, model: spec, prompt: prompt, language: language) {
+            case .text(let text):
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : TextCleanup.applyVocabulary(trimmed, vocabulary: vocabulary)
+            case .noSpeech, .failed:
+                return nil
+            }
+        }, completion: { [weak self] error in
+            guard let self = self else { return }
+            self.updateIcon()
+            if let error = error {
+                self.showNotification(title: "Voice", body: "Notetaker could not start: \(error)")
+            }
+        })
+    }
+
     // NSMenuDelegate — rebuild mic submenu each time menu opens
     func menuNeedsUpdate(_ menu: NSMenu) {
         for item in menu.items {
             if item.action == #selector(openSupport) {
                 item.title = SupportStore.shared.isSupporter ? "You're a Supporter \u{2665}" : "Support Voice\u{2026}"
+            }
+            if item.action == #selector(toggleNotetaker) {
+                let on = notetaker.isRecording
+                item.title = on ? "Stop Notetaker" : "Start Notetaker"
+                item.state = on ? .on : .off
+                if #available(macOS 14.0, *) {
+                    item.image = NSImage(systemSymbolName: on ? "stop.circle.fill" : "record.circle",
+                                         accessibilityDescription: nil)
+                }
             }
             if item.title == "Microphone", let submenu = item.submenu {
                 submenu.removeAllItems()
@@ -2865,6 +3008,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         audioCapture = nil
         recording?.wipe()
         recording = nil
+        notetaker.finalizeForQuit()
         NSApplication.shared.terminate(nil)
     }
 }

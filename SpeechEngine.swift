@@ -736,6 +736,8 @@ enum SelfTest {
         // Update URLs, models, recording, transcripts, pasteboard, terminals: SecuritySelfTest (Voice.swift).
         failures += SecuritySelfTest.run()
         failures += AboutLinks.selfTest()
+        // Notetaker mode: WAV streaming, incremental chunking, file output, retention (Notetaker.swift).
+        failures += NotetakerSelfTest.run()
 
         func ms(_ start: Date) -> String { String(format: "%4.0f ms", Date().timeIntervalSince(start) * 1000) }
 
